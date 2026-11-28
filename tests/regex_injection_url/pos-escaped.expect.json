@@ -1,0 +1,1 @@
+["sanitizer: regex-escaped: /[-/\\\\^$*+?.()|[\\]{}]/g", "string: after \"^\\s*(\"", "string: before \")?#\""]
