@@ -3,6 +3,7 @@ import { urlRead, windowName } from "../lib/sources.pgq";
 import { messageData } from "../lib/postmessage.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 // A computed key that folds to a constant, as obfuscators write them: (l = ["a", 1, "b"], l)[0], a sequence ending
 // in a literal, or an index into an array literal (["a", "b"][1]).
@@ -14,6 +15,7 @@ const constantKey = (n: string) => `(EXISTS { MATCH (${n})-[zx:SON {key: 'expres
 /** URL-derived value selects a method to call */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: [urlRead, windowName, messageData],
     mode: "deep",
     maxHops: 8,

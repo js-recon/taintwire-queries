@@ -2,6 +2,7 @@ import type { PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 // String members: a receiver whose binding is also read with any other member (t.options, t.push) is an object with
 // its own match(), such as a router, not a string.
@@ -15,6 +16,7 @@ const objectReceiver = (o: string) => `EXISTS { MATCH (${o})-[:REFERS_TO]->(zd)<
 /** URL-derived value compiled as a regular expression */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: [urlRead, windowName],
     mode: "deep",
     maxHops: 8,

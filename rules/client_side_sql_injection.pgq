@@ -2,10 +2,12 @@ import type { PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 /** URL-derived value reaches a SQL statement */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: [urlRead, windowName],
     mode: "deep",
     maxHops: 8,

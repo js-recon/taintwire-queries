@@ -2,10 +2,12 @@ import type { PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead } from "../lib/sources.pgq";
 import { documentDomainSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 /** URL-derived value written to document.domain */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: urlRead,
     mode: "deep",
     maxHops: 8,

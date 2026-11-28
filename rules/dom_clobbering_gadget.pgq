@@ -2,10 +2,12 @@ import type { PGRule, PGSelector } from "@js-recon/taintwire";
 import { clobberable } from "../lib/sources.pgq";
 import { scriptSinks, htmlSinks, navigationSinks, linkSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 /** clobberable global reaches a script, HTML or navigation sink */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: clobberable,
     mode: "deep",
     maxHops: 8,

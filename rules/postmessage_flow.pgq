@@ -2,10 +2,12 @@ import type { PGRule, PGSelector } from "@js-recon/taintwire";
 import { messageData } from "../lib/postmessage.pgq";
 import { htmlSinks, jsExecSinks, navigationSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 /** message event data reaches an HTML, JS execution or navigation sink */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: messageData,
     mode: "deep",
     maxHops: 8,

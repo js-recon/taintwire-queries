@@ -3,6 +3,7 @@ import { pga } from "../lib/pga.pgq";
 import { urlRead, windowName, responseBody, storedValue } from "../lib/sources.pgq";
 import { messageData } from "../lib/postmessage.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 // Calls that put an element into the document: an element passed to one is not detached.
 const insertions = pga.list(["appendChild", "insertBefore", "append", "prepend", "replaceWith", "replaceChild", "before", "after",
@@ -11,6 +12,7 @@ const insertions = pga.list(["appendChild", "insertBefore", "append", "prepend",
 /** a detached element's innerHTML is used to strip tags or decode entities */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: [urlRead, windowName, messageData, responseBody, storedValue],
     mode: "deep",
     maxHops: 8,
