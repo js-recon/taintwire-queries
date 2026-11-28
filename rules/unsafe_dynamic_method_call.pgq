@@ -4,6 +4,13 @@ import { messageData } from "../lib/postmessage.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 
+// A computed key that folds to a constant, as obfuscators write them: (l = ["a", 1, "b"], l)[0], a sequence ending
+// in a literal, or an index into an array literal (["a", "b"][1]).
+const constantKey = (n: string) => `(EXISTS { MATCH (${n})-[zx:SON {key: 'expressions'}]->(zl) WHERE ${n}.type = 'SequenceExpression' AND zl.type IN ${pga.literals}
+    AND NOT EXISTS { MATCH (${n})-[zy:SON {key: 'expressions'}]->() WHERE zy.idx > zx.idx } }
+  OR EXISTS { MATCH (${n})-[:SON {key: 'object'}]->(za), (${n})-[:SON {key: 'property'}]->(zi) WHERE ${n}.type = 'MemberExpression' AND zi.type = 'NumericLiteral'
+    AND (za.type = 'ArrayExpression' OR (za.type = 'SequenceExpression' AND EXISTS { MATCH (za)-[:SON {key: 'expressions'}]->(zq)-[:SON {key: 'right'}]->(zr) WHERE zq.type = 'AssignmentExpression' AND zr.type = 'ArrayExpression' })) })`;
+
 /** URL-derived value selects a method to call */
 export const sink: PGSelector = {
     interceptors,
@@ -12,11 +19,11 @@ export const sink: PGSelector = {
     maxHops: 8,
     cypher: [
         { query: `MATCH (c:CallExpression)${pga.callee}(m:MemberExpression)${pga.property}(n)
-WHERE m.props CONTAINS '"computed":true' AND NOT n.type IN ${pga.literals}
+WHERE m.props CONTAINS '"computed":true' AND NOT n.type IN ${pga.literals} AND NOT ${constantKey("n")}
 ${pga.ret("'obj[key]()'")}` },
         // obj[key].apply(obj, args) / .call(...), the RPC-dispatch shape (reveal.js postMessage API).
         { query: `MATCH (c:CallExpression)${pga.callee}(cm:MemberExpression)${pga.property}(ap:Identifier), (cm)${pga.object}(m:MemberExpression)${pga.property}(n)
-WHERE ap.name IN ['apply', 'call'] AND cm.props CONTAINS '"computed":false' AND m.props CONTAINS '"computed":true' AND NOT n.type IN ${pga.literals}
+WHERE ap.name IN ['apply', 'call'] AND cm.props CONTAINS '"computed":false' AND m.props CONTAINS '"computed":true' AND NOT n.type IN ${pga.literals} AND NOT ${constantKey("n")}
 ${pga.ret("'obj[key].' + ap.name + '()'")}` },
     ],
 };
