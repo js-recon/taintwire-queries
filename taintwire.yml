@@ -7,9 +7,6 @@
 #            false, and raise `version` (and package.json), once a taintwire release has those features.
 #   branch   the js-recon/taintwire branch to build when dev is true.
 #
-# Unreleased engine features the rules use while dev is true:
-#   - interceptor queries with $path (lib/interceptors.pgq sanitizer rows)
-#   - PGSelector.exclusions (lib/env.pgq)
-version: 0.2.0-alpha.7
-dev: true
+version: 0.2.0-alpha.8
+dev: false
 branch: dev

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 - 2026-11-29
+
+### Added
+
+- Identify sanitizer interceptors on the source-to-sink path and recognize worker message listeners and constant computed keys.
+- Recognize named constants, raw search and hash values behind names or ternaries, and own-origin postMessage targets as confinements.
+
+### Fixed
+
+- Exclude legacy-browser fallbacks, IE-only branches and uncalled `.load(url)` paths from applicable findings.
+- Refine receiver and key types for router matches and prototype pollution, and require sanitizer attribute removal to occur in the attribute loop.
+- Use taintwire 0.2.0-alpha.8 for path-aware interceptors, exclusions and improved reaching definitions.
+
 ## 0.2.0 - 2026-11-26
 
 ### Added
