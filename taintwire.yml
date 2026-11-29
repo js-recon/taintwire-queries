@@ -1,0 +1,15 @@
+# The taintwire engine this pack is tested with and meant to run on. scripts/taintwire.mjs reads it, and CI uses it
+# to pick the engine (see README, "Which taintwire").
+#
+#   version  the released @js-recon/taintwire the pack is pinned to; must equal the devDependency in package.json.
+#   dev      true when the rules use engine features that `version` doesn't have yet (they are on taintwire's
+#            `branch`). CI then builds taintwire from that branch instead of installing the release. Set it back to
+#            false, and raise `version` (and package.json), once a taintwire release has those features.
+#   branch   the js-recon/taintwire branch to build when dev is true.
+#
+# Unreleased engine features the rules use while dev is true:
+#   - interceptor queries with $path (lib/interceptors.pgq sanitizer rows)
+#   - PGSelector.exclusions (lib/env.pgq)
+version: 0.2.0-alpha.7
+dev: true
+branch: dev

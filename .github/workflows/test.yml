@@ -13,5 +13,8 @@ jobs:
         with:
           node-version: "22"
       - run: npm install --no-audit --no-fund
+      # taintwire.yml picks the engine: the pinned release, or (dev: true) taintwire built from its dev branch
+      - name: Set up the taintwire engine from taintwire.yml
+        run: node scripts/taintwire.mjs --setup
       - name: Validate every .pgq file and run each rule on its pos/neg snippets
         run: npm test
