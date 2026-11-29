@@ -8,6 +8,9 @@
 //   checks: a recognised test on the tainted value inside a guard (kind check), text such as `contains "http:"`.
 //           A check describes its own expression; a `!` around it, or the guard's polarity, still applies.
 //
+//   sanitizers: a call on the way to the sink ($path) that limits what the value can hold (kind sanitizer): it
+//           becomes a number, is HTML-escaped, URL-encoded or regex-escaped, or only fixed alternatives are captured.
+//
 // Every guard test references the taint (a $flow node inside it), and the walk from the guard to the sink stays in
 // one function, so a check in an outer function doesn't count for a callback that runs later.
 import type { PGCypher } from "@js-recon/taintwire";
@@ -190,5 +193,56 @@ WHERE ${inFlow("o")} AND o.type IN ['Identifier', 'MemberExpression']
 ${row("o", "'check'", "'is truthy'")}`,
 };
 
-/** Guards first (checks read their tests from $found), then the checks. */
-export const interceptors: PGCypher[] = [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy];
+// A call c the value passes through: on $path itself, or between two consecutive $path nodes (x inside c inside y),
+// where the flow jumped over it (an argument widened to the return that wraps the call). Anchored on $path: offsets
+// only, label-free except c.
+const throughCall = `MATCH (x) WHERE x.id IN $path
+OPTIONAL MATCH (y) WHERE y.id IN $path AND list_position($path, y.id) = list_position($path, x.id) + 1
+MATCH (c:CallExpression) WHERE c.file = x.file AND c.startOffset <= x.startOffset AND c.endOffset >= x.endOffset
+  AND (c.id = x.id OR (y IS NOT NULL AND y.id <> c.id AND y.file = c.file AND y.startOffset <= c.startOffset AND y.endOffset >= c.endOffset))`;
+// ... or the call a wrapper returns: a $path call resolved to a function whose return value is c (format(v) with
+// function format(x) { return accounting.formatMoney(x) }), as the path may widen over the wrapper.
+const throughWrapper = `MATCH (x:CallExpression)-[:CALLS]->(fn) WHERE x.id IN $path
+MATCH (rs:ReturnStatement)${pga.argument}(c:CallExpression) WHERE rs.file = fn.file AND rs.startOffset > fn.startOffset AND rs.endOffset <= fn.endOffset`;
+const callName = `MATCH (c)${pga.callee}(f)
+OPTIONAL MATCH (f)${pga.property}(fp:Identifier)
+OPTIONAL MATCH (f)${pga.object}(fo)
+WITH DISTINCT c, f, fo, coalesce(fp.name, f.name) AS name`;
+/** Rows of a sanitizer `where` on the calls the value passes through, directly or in a wrapper's return. */
+const sanitizer = (where: string, text: string, extra = "") =>
+    [throughCall, throughWrapper].map((m) => `${m}\n${callName}${extra}\nWHERE ${where}\n${row("c", "'sanitizer'", text)}`).join("\nUNION\n");
+const NUMERIC = pga.list(["Number", "parseInt", "parseFloat", "toFixed", "toPrecision", "formatMoney", "formatNumber", "formatColumn"]);
+// escapeHtml, escape_html, htmlEscape, escapeMarkup, encodeHTML, sanitize, sanitizeHtml, filterXSS, ...
+const HTML = "(?i)(sanitize[a-z_]*|escape_?(html|markup|xml)|html_?(escape|encode)|encode_?html|filter_?xss)";
+
+/** The value becomes a number: Number(), parseInt/parseFloat, toFixed, Math.*, a money/number formatter. */
+const numeric: PGCypher = { query: sanitizer(`name IN ${NUMERIC} OR fo.name = 'Math'`, "'number: ' + name") };
+
+/** An HTML sanitizer or escaper: DOMPurify.sanitize, escapeHtml-like names. */
+const htmlEscape: PGCypher = { query: sanitizer(`name =~ '${HTML}' OR fo.name = 'DOMPurify'`, "'html: ' + name") };
+
+/** encodeURIComponent: the value can't add a /, ?, # or : of its own. */
+const urlEncode: PGCypher = {
+    query: sanitizer(`f.type = 'Identifier' AND name = 'encodeURIComponent'`, "'url-encoded: encodeURIComponent'"),
+};
+
+/** x.replace(/[...]/g, "\\$&"): every regex metacharacter is escaped, so the value only matches itself. */
+const regexEscape: PGCypher = {
+    query: sanitizer(
+        `name = 'replace' AND a0.idx = 0 AND a1.idx = 1 AND e.value = '\\\\$&' AND raw STARTS WITH '/['`,
+        "'regex-escaped: ' + raw",
+        `\nMATCH (c)${pga.arguments("a0")}(r:RegExpLiteral), (c)${pga.arguments("a1")}(e:StringLiteral)\nWITH c, name, a0, a1, e, ${regex("r")} AS raw`
+    ),
+};
+
+/** x.match(/k=(a|b)/): one group of fixed alternatives and no wildcard outside it, so every element is fixed. */
+const fixedCapture: PGCypher = {
+    query: sanitizer(
+        `name IN ['match', 'exec'] AND rest <> raw AND NOT (rest CONTAINS '(' OR rest CONTAINS '[' OR rest CONTAINS '.' OR rest CONTAINS '*' OR rest CONTAINS '+' OR rest CONTAINS '?' OR rest CONTAINS '\\\\')`,
+        "'fixed alternatives: ' + raw",
+        `\nMATCH (c)${pga.arguments("a0")}(r:RegExpLiteral) WHERE a0.idx = 0\nWITH c, name, ${regex("r")} AS raw\nWITH c, name, raw, regexp_replace(raw, '[(]([-a-zA-Z0-9_]+[|])+[-a-zA-Z0-9_]+[)]', '') AS rest`
+    ),
+};
+
+/** Guards first (checks read their tests from $found), then the checks, then the sanitizers on $path. */
+export const interceptors: PGCypher[] = [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, numeric, htmlEscape, urlEncode, regexEscape, fixedCapture];

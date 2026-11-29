@@ -2,10 +2,12 @@ import type { PGRule, PGSelector } from "@js-recon/taintwire";
 import { storedValue } from "../lib/sources.pgq";
 import { htmlSinks, frameworkHtmlSinks, jsExecSinks, scriptSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 
 /** stored value reaches an HTML or JavaScript execution sink */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     from: storedValue,
     mode: "deep",
     maxHops: 8,

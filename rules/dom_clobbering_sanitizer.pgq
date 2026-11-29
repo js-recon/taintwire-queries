@@ -39,10 +39,18 @@ ${pga.ret("'parsed tree passed to .' + mp.name")}` },
     ],
 };
 
+// The removal is part of the attribute loop: one loop statement (or forEach/map/filter/some/every call) holds both
+// the attributes read n and the removeAttribute call c. A hydrating diff that copies node.attributes into a props map
+// and removes some unrelated attribute elsewhere is no sanitizer.
+const LOOPS = pga.list(["ForStatement", "WhileStatement", "DoWhileStatement", "ForOfStatement", "ForInStatement"]);
+const sameLoop = `EXISTS { MATCH (zl) WHERE zl.file = n.file AND zl.startOffset <= n.startOffset AND zl.endOffset >= n.endOffset
+    AND zl.startOffset <= c.startOffset AND zl.endOffset >= c.endOffset AND (zl.type IN ${LOOPS}
+      OR (zl.type = 'CallExpression' AND EXISTS { MATCH (zl)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'property'}]->(zlp) WHERE zlp.name IN ['forEach', 'map', 'filter', 'some', 'every'] })) }`;
 // The attribute loop over node.attributes; n is the read, o its node identifier, d the node's declaration.
 const loop = `MATCH (n:MemberExpression)${pga.property}(p:Identifier), (n)${pga.object}(o:Identifier)${pga.refersTo}(d),
   ${pga.methodCall("c", "cm", "q")}, (cm)${pga.object}(o2:Identifier)${pga.refersTo}(d)
 WHERE p.name = 'attributes' AND q.name = 'removeAttribute' AND n.props CONTAINS '"computed":false'
+  AND ${sameLoop}
   AND NOT EXISTS { MATCH (z) WHERE z.file = n.file AND z.name IN ['HTMLFormElement', 'NamedNodeMap'] }
   AND NOT EXISTS { MATCH (n)${pga.of.object}(zm:MemberExpression)${pga.property}(zp:Identifier)
     WHERE zm.props CONTAINS '"computed":false' AND NOT zp.name IN ['length', 'item', 'getNamedItem'] }
@@ -78,6 +86,7 @@ export const sink: PGSelector = {
         // for (...; a < node.attributes.length; ...) { ...; node.removeAttribute(attr.name) }: a <form> holding
         // <input id=attributes> makes node.attributes that input, so the loop sees no attributes and removes none.
         // Left out:
+        // - a removeAttribute outside the loop that reads node.attributes (a hydrating virtual-DOM diff);
         // - a sanitizer that checks for clobbering (DOMPurify's instanceof HTMLFormElement / NamedNodeMap);
         // - x.attributes.<name> other than length/item/getNamedItem: not a NamedNodeMap (r.attributes.tokens);
         // - one that removes the node itself (x.remove(), x.parentNode.removeChild(x)) when its tag is not allowed and

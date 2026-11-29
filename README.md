@@ -15,8 +15,10 @@ js-recon taintwire analyze -g example.pg -q taintwire-queries/rules
 | `lib/sinks.pgq` | Sink queries shared by two or more rules, as lists to spread into `cypher:`: `htmlSinks`, `scriptSinks`, `storageSinks`, `navigationSinks`, ... |
 | `lib/sources.pgq` | Taint sources shared by the rules: URL reads, `window.name`, response bodies, stored values, `Math.random()`, ... |
 | `lib/postmessage.pgq` | Message listeners and their `event.data` reads, chained with `uses` |
-| `lib/interceptors.pgq` | What could stop a value at a sink: the conditions the tainted value must pass (enclosing `if`/ternary, `&&`/`\|\|`, early `return`) and the checks inside them (`indexOf`, `startsWith`, regex tests, ...). Every rule's sink lists them in `interceptors`. |
+| `lib/interceptors.pgq` | What could stop a value at a sink: the conditions the tainted value must pass (enclosing `if`/ternary, `&&`/`\|\|`, early `return`) and the checks inside them (`indexOf`, `startsWith`, regex tests, ...), and the sanitizers the value passes on its way (`sanitizer`: a number, HTML-escaped, URL-encoded, regex-escaped, fixed alternatives). Every rule's sink lists them in `interceptors`. |
+| `lib/env.pgq` | Flows that can't run, listed in `exclusions`: a sink only in a fallback for browsers without a standard feature, only under an old-IE test, or inside a `.load(url)` implementation nothing calls with a URL. A row drops the finding. |
 | `lib/confinements.pgq` | How a value ends up in a sink: a same-origin `path`, the `query` or `fragment`, a fixed `origin`, a jQuery `selector` that can't start with `<`, or a `sink` API that confines it (`history.pushState`/`replaceState`, `postMessage` to a pinned origin). Listed in `confinements` on the URL, request, jQuery selector and postMessage sinks. |
+| `taintwire.yml` | The taintwire engine the pack is pinned to, and whether it needs taintwire's dev branch (see [Which taintwire](#which-taintwire)). `scripts/taintwire.mjs` reads it. |
 | `rules/<id>.pgq` | One rule per file. Each file exports its sink selector as `sink`, and the rule as its default export. |
 | `tests/<id>/pos.js`, `neg.js` | A snippet the rule must report, and one it must not. Extra cases go in `pos-<case>.js` and `neg-<case>.js`. |
 | `tests/<id>/<case>.expect.json` | Optional: the exact `"kind: text"` interceptor lines that case's findings must carry, such as `"if: must be true"`. Interceptors run only in cases that have one. |
@@ -64,3 +66,9 @@ js-recon taintwire validate -q .
 ```
 
 `npm test` needs Node.js 22.18 or newer. `.vscode/settings.json` makes VS Code treat `.pgq` as TypeScript.
+
+## Which taintwire
+
+[`taintwire.yml`](taintwire.yml) says which engine the pack runs on: `version` is the released `@js-recon/taintwire` it is pinned to (the same as the devDependency in `package.json`), and `dev: true` means the rules already use engine features that are only on taintwire's `branch` (usually `dev`). CI follows it: with `dev: false` it tests against the npm release, with `dev: true` it builds taintwire from that branch and links it (`node scripts/taintwire.mjs --setup`). Locally, `node scripts/taintwire.mjs` prints the config and the engine in use; with `dev: true`, link a checkout of taintwire's branch (`npm install ../taintwire`, after `npm run build` there).
+
+When a taintwire release ships the features, set `dev: false`, raise `version` and the devDependency together, and release the pack.

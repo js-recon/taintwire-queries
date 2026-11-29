@@ -2,11 +2,13 @@ import type { PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlReadNoHref } from "../lib/sources.pgq";
 import { linkSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
+import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
 
 /** URL-derived value reaches a URL-valued attribute */
 export const sink: PGSelector = {
     interceptors,
+    exclusions,
     confinements,
     from: urlReadNoHref,
     mode: "deep",
