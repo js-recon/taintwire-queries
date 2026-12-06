@@ -13,10 +13,40 @@ const sameOrigin = (n: string) => `(${pga.leads(n, "(/[^/\\x5c]|[?#]|https?://[^
  OR EXISTS { MATCH (${n})-[:SON {key: 'left'}]->(zx), (zp)-[:SON {key: 'right'}]->(zl) WHERE zl.type = 'StringLiteral' AND zl.value STARTS WITH '/#' AND zp.operator = '+' AND zp.file = ${n}.file AND zp.startOffset = ${n}.startOffset AND zp.id <> ${n}.id }
  OR EXISTS { MATCH (${n})-[zw:SON {key: 'arguments'}]->(zv)-[:SON {key: 'left'}]->(zx), (zp)-[:SON {key: 'right'}]->(zl) WHERE zw.idx = 0 AND zl.type = 'StringLiteral' AND zl.value STARTS WITH '/#' AND zp.operator = '+' AND zp.file = zv.file AND zp.startOffset = zv.startOffset AND zp.id <> zv.id })`;
 
-/** setTimeout/setInterval given a function: a call that returns one (f.bind(x), wrap(f)) or a name bound to one. */
-const timerFunction = (f: string, n: string) => `(${f} IN ['setTimeout', 'setInterval'] AND (${n}.type = 'CallExpression'
- OR EXISTS { MATCH (${n})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx) WHERE zx.type = 'FunctionDeclaration' }
- OR EXISTS { MATCH (${n})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx)-[:SON {key: 'init'}]->(zi) WHERE zi.type IN ${pga.functions} }))`;
+// Only suppress elements whose binding cannot escape or be used for navigation.
+// Optional nodes are label-free because a graph may have no table for a particular AST type.
+const detachedUrlParser = (o: string) => `EXISTS {
+ MATCH (${o})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zdecl)-[:SON {key: 'init'}]->(zc)-[:SON {key: 'callee'}]->(zcm)-[:SON {key: 'property'}]->(zcp),
+       (zc)-[:SON {key: 'arguments', idx: 0}]->(zt), (zcm)-[:SON {key: 'object'}]->(zdoc)
+ WHERE zdecl.type = 'VariableDeclarator' AND zc.type = 'CallExpression' AND zcm.type = 'MemberExpression'
+   AND zcp.name = 'createElement' AND zdoc.name = 'document' AND ${pga.isGlobal("zdoc")}
+   AND zt.type = 'StringLiteral' AND lower(zt.value) IN ['a', 'base']
+   AND EXISTS { MATCH (zf) WHERE zf.file = zdecl.file AND zf.type IN ${pga.functions}
+     AND zf.startOffset <= zdecl.startOffset AND zf.endOffset >= zdecl.endOffset }
+   AND NOT EXISTS { MATCH (zw)-[:WRITES]->(zd) WHERE zw.id <> zdecl.id }
+   AND NOT EXISTS { MATCH (zr)-[:REFERS_TO]->(zd)
+     WHERE NOT EXISTS { MATCH (zr)<-[:SON {key: 'object'}]-(zm)-[:SON {key: 'property'}]->(zp)
+       WHERE zm.type = 'MemberExpression' AND zm.props CONTAINS '"computed":false'
+         AND zp.name IN ['href', 'hostname', 'host', 'protocol', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password'] } }
+}`;
+
+/** Timer callbacks that are syntactically functions, including the result of Function.prototype.bind. */
+const timerFunction = (f: string, n: string) => `(${f} IN ['setTimeout', 'setInterval'] AND (
+ EXISTS {
+   MATCH (${n})-[:SON {key: 'callee'}]->(zm)-[:SON {key: 'property'}]->(zb), (zm)-[:SON {key: 'object'}]->(zo)
+   WHERE ${n}.type = 'CallExpression' AND zm.type = 'MemberExpression' AND zb.name = 'bind' AND (
+     zo.type IN ${pga.functions}
+     OR EXISTS { MATCH (zo)-[:REFERS_TO]->(zf)<-[:SON {key: 'id'}]-(zfd)
+       WHERE zfd.type = 'FunctionDeclaration' AND NOT EXISTS { MATCH (zw)-[:WRITES]->(zf) } }
+     OR EXISTS { MATCH (zo)-[:REFERS_TO]->(zf)<-[:SON {key: 'id'}]-(zfd)-[:SON {key: 'init'}]->(zi)
+       WHERE zi.type IN ${pga.functions} AND NOT EXISTS { MATCH (zw)-[:WRITES]->(zf) WHERE zw.id <> zfd.id } }
+   )
+ }
+ OR EXISTS { MATCH (${n})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx)
+   WHERE zx.type = 'FunctionDeclaration' AND NOT EXISTS { MATCH (zw)-[:WRITES]->(zd) } }
+ OR EXISTS { MATCH (${n})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx)-[:SON {key: 'init'}]->(zi)
+   WHERE zi.type IN ${pga.functions} AND NOT EXISTS { MATCH (zw)-[:WRITES]->(zd) WHERE zw.id <> zx.id } }
+))`;
 
 /** Header names a script can't set (the browser drops them): the Fetch spec's forbidden request headers. */
 const forbiddenHeader = (k: string) => `(lower(coalesce(${k}.name, ${k}.value)) IN ['accept-charset', 'accept-encoding', 'access-control-request-headers', 'access-control-request-method', 'connection', 'content-length', 'cookie', 'cookie2', 'date', 'dnt', 'expect', 'host', 'keep-alive', 'origin', 'referer', 'set-cookie', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'via']
@@ -75,7 +105,7 @@ WHERE p.name IN ['execCommand'] AND a0.idx = 0 AND a1.idx = 2 AND kq.value IN ['
 ${pga.ret("p.name")}` },
 ];
 
-/** Run as JavaScript: eval(v), Function(v)/new Function(v), and setTimeout/setInterval(v) with a string (a function, a call returning one, or a name bound to one is left out). */
+/** Run as JavaScript: eval(v), Function(v)/new Function(v), and setTimeout/setInterval(v) with a string. */
 export const jsExecSinks: PGCypher[] = [
     { query: `MATCH ${pga.call()}, (c)${pga.arguments("a")}(n)
 WHERE ((f.name IN ['eval', 'setTimeout', 'setInterval'] AND a.idx = 0) OR f.name = 'Function') AND NOT n.type IN ${pga.functions} AND NOT n.type IN ${pga.literalsNoRegExp}
@@ -188,7 +218,11 @@ export const navigationSinks: PGCypher[] = [
 WHERE l.name = 'location' AND ${pga.isGlobal("l")} AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
 ${pga.ret("'location='")}` },
     { query: `MATCH (a:AssignmentExpression)${pga.left}(:MemberExpression)${pga.property}(q:Identifier), (a)${pga.right}(n)
-WHERE q.name IN ['location', 'href'] AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
+WHERE q.name = 'location' AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
+${pga.ret("q.name + '='")}` },
+    { query: `MATCH (a:AssignmentExpression)${pga.left}(l:MemberExpression)${pga.property}(q:Identifier), (l)${pga.object}(o), (a)${pga.right}(n)
+WHERE q.name = 'href' AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
+  AND NOT ${detachedUrlParser("o")}
 ${pga.ret("q.name + '='")}` },
     { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n), (cm)${pga.object}(o)
 WHERE a.idx = 0 AND ((p.name IN ['assign', 'replace'] AND ${pga.named("o", "location")}) OR (p.name = 'open' AND o.name = 'window')) AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}

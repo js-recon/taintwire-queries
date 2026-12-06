@@ -45,7 +45,11 @@ ${pga.ret("'parsed tree passed to .' + mp.name")}` },
 const LOOPS = pga.list(["ForStatement", "WhileStatement", "DoWhileStatement", "ForOfStatement", "ForInStatement"]);
 const sameLoop = `EXISTS { MATCH (zl) WHERE zl.file = n.file AND zl.startOffset <= n.startOffset AND zl.endOffset >= n.endOffset
     AND zl.startOffset <= c.startOffset AND zl.endOffset >= c.endOffset AND (zl.type IN ${LOOPS}
-      OR (zl.type = 'CallExpression' AND EXISTS { MATCH (zl)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'property'}]->(zlp) WHERE zlp.name IN ['forEach', 'map', 'filter', 'some', 'every'] })) }`;
+      OR (zl.type = 'CallExpression' AND EXISTS { MATCH (zl)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'property'}]->(zlp) WHERE zlp.name IN ['forEach', 'map', 'filter', 'some', 'every'] }))
+    AND NOT EXISTS { MATCH (zi) WHERE zi.file = n.file AND (zi.type IN ${LOOPS}
+      OR (zi.type = 'CallExpression' AND EXISTS { MATCH (zi)-[:SON {key: 'callee'}]->(zim)-[:SON {key: 'property'}]->(zip) WHERE zip.name IN ['forEach', 'map', 'filter', 'some', 'every'] }))
+      AND zi.startOffset > zl.startOffset AND zi.endOffset < zl.endOffset
+      AND zi.startOffset <= n.startOffset AND zi.endOffset >= n.endOffset AND NOT (zi.startOffset <= c.startOffset AND zi.endOffset >= c.endOffset) } }`;
 // The attribute loop over node.attributes; n is the read, o its node identifier, d the node's declaration.
 const loop = `MATCH (n:MemberExpression)${pga.property}(p:Identifier), (n)${pga.object}(o:Identifier)${pga.refersTo}(d),
   ${pga.methodCall("c", "cm", "q")}, (cm)${pga.object}(o2:Identifier)${pga.refersTo}(d)
