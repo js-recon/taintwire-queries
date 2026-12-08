@@ -3,8 +3,8 @@
 var icons = { star: { width: 14 }, heart: { width: 16 } };
 function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 function icon(name) {
-    name = name.replace(/^octicon-/, "");
-    has(icons, name) || (name = "mark-github");
-    return '<svg class="octicon octicon-' + name + '"></svg>';
+    name = name.replace(/^icon-/, "");
+    has(icons, name) || (name = "default");
+    return '<svg class="icon icon-' + name + '"></svg>';
 }
 document.getElementById("b").innerHTML = icon(location.hash.slice(1));
