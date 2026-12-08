@@ -11,8 +11,14 @@
 //   sanitizers: a call on the way to the sink ($path) that limits what the value can hold (kind sanitizer): it
 //           becomes a number, is HTML-escaped, URL-encoded or regex-escaped, or only fixed alternatives are captured.
 //
-// Every guard test references the taint (a $flow node inside it), and the walk from the guard to the sink stays in
-// one function, so a check in an outer function doesn't count for a callback that runs later.
+//   message-auth: a guard that doesn't test the taint but authenticates a message: it reads x.origin or x.source
+//           (or a variable set from one), compares a sibling e.data.<field> of the source's event with a non-literal
+//           (a per-instance key; a literal is attacker-chosen), or passes that event to a predicate. Text as for guards.
+//   gate:   any other guard whose test has no tainted node (a user-agent flag, a feature flag, process.env): the
+//           sink runs only when it holds. Never a barrier by itself, but it explains when the sink is reachable.
+//
+// The walk from the guard to the sink stays in one function, so a check in an outer function doesn't count for a
+// callback that runs later.
 import type { PGCypher } from "@js-recon/taintwire";
 import { pga } from "./pga.pgq";
 
@@ -31,16 +37,51 @@ const tainted = (t: string) => `EXISTS { MATCH (${t})-[:SON*0..${TEST_DEPTH}]->(
 const inFlow = (o: string) => `(${o}.id IN $flow OR (${o}.type = 'MemberExpression' AND EXISTS { MATCH (${o})-[:SON {key: 'object'}]->(zf) WHERE zf.id IN $flow }))`;
 const row = (n: string, kind: string, text: string) =>
     `RETURN ${n}.id AS id, ${kind} AS kind, ${text} AS text, ${pga.loc(n)}`;
+// n is inside t, by offsets: as EXISTS walks under t in a RETURN or WITH, Ladybug ran them over every node first
+// (>90s a query on a 60 MB graph).
+const inside = (n: string, t: string) => `${n}.file = ${t}.file AND ${n}.startOffset >= ${t}.startOffset AND ${n}.endOffset <= ${t}.endOffset`;
+// Objects whose .origin is the page's own, not a message's.
+const NOT_EVENT = pga.list(["location", "window", "document", "self", "globalThis", "top", "parent"]);
+const ORIGIN = `zq.name IN ['origin', 'source'] AND zo.type = 'Identifier' AND NOT zo.name IN ${NOT_EVENT}`;
+// The event the source is read from: the leftmost identifier zp of $source when $source is <zp>.data...
+const event = `(zs)-[:SON*1..4]->(zp)<-[:SON {key: 'object'}]-(zd)-[:SON {key: 'property'}]->(zdp)`;
+const isEvent = `zs.id = $source AND zp.type = 'Identifier' AND zp.file = zs.file AND zp.startOffset = zs.startOffset AND zdp.name = 'data'`;
+/**
+ * The row of a guard on test t whose kind is `kind` when t is tainted; otherwise message-auth when t authenticates a
+ * message (see above), else gate. One OPTIONAL MATCH count per message-auth shape, each joined to t by offsets: as
+ * EXISTS walks under t (in a RETURN, WITH or CASE) Ladybug ran them over the whole graph, >90s a query on a 60 MB
+ * graph; this is ~1s.
+ */
+const guardRow = (kind: string, text: string) => `WITH DISTINCT t, ${kind} AS gk, ${text} AS gt
+OPTIONAL MATCH (zt) WHERE zt.id IN $flow AND ${inside("zt", "t")}
+WITH t, gk, gt, count(zt) AS nt
+// x.origin / x.source
+OPTIONAL MATCH (zm)-[:SON {key: 'object'}]->(zo), (zm)-[:SON {key: 'property'}]->(zq)
+  WHERE nt = 0 AND ${inside("zm", "t")} AND zm.type = 'MemberExpression' AND ${ORIGIN}
+WITH t, gk, gt, nt, count(zm) AS n1
+// a variable set from x.origin / x.source
+OPTIONAL MATCH (zm)-[:REFERS_TO]->(zi)<-[:SON {key: 'id'}]-(zr)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'property'}]->(zq), (zn)-[:SON {key: 'object'}]->(zo)
+  WHERE nt = 0 AND ${inside("zm", "t")} AND zn.type = 'MemberExpression' AND ${ORIGIN}
+WITH t, gk, gt, nt, n1, count(zm) AS n2
+// <event>.data.<field> compared with a non-literal
+OPTIONAL MATCH (zm)-[zx:SON]->(zv)-[:SON {key: 'object'}]->(zvd)-[:SON {key: 'object'}]->(zo), (zvd)-[:SON {key: 'property'}]->(zq), (zm)-[zy:SON]->(zl), ${event}
+  WHERE nt = 0 AND ${isEvent} AND ${inside("zm", "t")} AND zm.operator IN ['===', '==', '!==', '!='] AND zx.key IN ['left', 'right'] AND zy.key IN ['left', 'right']
+    AND zx.key <> zy.key AND zo.type = 'Identifier' AND zo.name = zp.name AND zq.name = 'data' AND NOT zl.type IN ${pga.literals}
+WITH t, gk, gt, nt, n1, n2, count(zm) AS n3
+// <event> passed to a predicate
+OPTIONAL MATCH (zm)-[:SON {key: 'arguments'}]->(zo), ${event}
+  WHERE nt = 0 AND ${isEvent} AND ${inside("zm", "t")} AND zm.type = 'CallExpression' AND zo.type = 'Identifier' AND zo.name = zp.name
+WITH t, gk, gt, nt, n1, n2, n3, count(zm) AS n4
+${row("t", "CASE WHEN nt > 0 THEN gk WHEN n1 + n2 + n3 + n4 > 0 THEN 'message-auth' ELSE 'gate' END", "gt")}`;
 const exits = pga.list(["ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"]);
 
-/** if (t) sink / t ? sink : x, and their else branches. */
+/** if (t) sink / t ? sink : x, and their else branches (tainted t, else message-auth or gate). */
 const branch: PGCypher = {
     query: `MATCH (k) WHERE k.id = $sink
 MATCH (g)-[b:SON]->(br)
 WHERE g.type IN ['IfStatement', 'ConditionalExpression'] AND b.key IN ['consequent', 'alternate'] AND ${holds("br")} AND ${sameFunction("g")}
 MATCH (g)${pga.test}(t)
-WHERE ${tainted("t")}
-${row("t", "CASE g.type WHEN 'IfStatement' THEN 'if' ELSE 'ternary' END", "CASE b.key WHEN 'consequent' THEN 'must be true' ELSE 'must be false' END")}`,
+${guardRow("CASE g.type WHEN 'IfStatement' THEN 'if' ELSE 'ternary' END", "CASE b.key WHEN 'consequent' THEN 'must be true' ELSE 'must be false' END")}`,
 };
 
 /** sink = t ? x : y, the ternary being the sink value itself: the branch that carries the taint decides the polarity. */
@@ -56,8 +97,7 @@ const logical: PGCypher = {
 MATCH (g)-[:SON {key: 'right'}]->(br)
 WHERE g.type = 'LogicalExpression' AND g.operator IN ['&&', '||'] AND ${holds("br")} AND ${sameFunction("g")}
 MATCH (g)${pga.left}(t)
-WHERE ${tainted("t")}
-${row("t", "'and-or'", "CASE g.operator WHEN '&&' THEN 'must be true' ELSE 'must be false' END")}`,
+${guardRow("'and-or'", "CASE g.operator WHEN '&&' THEN 'must be true' ELSE 'must be false' END")}`,
 };
 
 /** if (t) return; ... sink: an earlier statement of an enclosing block leaves when t holds. */
@@ -68,8 +108,7 @@ WHERE blk.type IN ['BlockStatement', 'Program'] AND g.type = 'IfStatement' AND a
   AND NOT EXISTS { MATCH (g)-[:SON {key: 'alternate'}]->() }
 MATCH (g)-[:SON {key: 'consequent'}]->(c), (g)${pga.test}(t)
 WHERE (c.type IN ${exits} OR EXISTS { MATCH (c)-[zb:SON {key: 'body'}]->(zx) WHERE zx.type IN ${exits} })
-  AND ${tainted("t")}
-${row("t", "'early-exit'", "'must be false'")}`,
+${guardRow("'early-exit'", "'must be false'")}`,
 };
 
 /** switch (t) { case v: ... sink }: t must equal v, or under default match no case. */
@@ -201,16 +240,22 @@ OPTIONAL MATCH (y) WHERE y.id IN $path AND list_position($path, y.id) = list_pos
 MATCH (c:CallExpression) WHERE c.file = x.file AND c.startOffset <= x.startOffset AND c.endOffset >= x.endOffset
   AND (c.id = x.id OR (y IS NOT NULL AND y.id <> c.id AND y.file = c.file AND y.startOffset <= c.startOffset AND y.endOffset >= c.endOffset))`;
 // ... or the call a wrapper returns: a $path call resolved to a function whose return value is c (format(v) with
-// function format(x) { return accounting.formatMoney(x) }), as the path may widen over the wrapper.
+// function format(x) { return accounting.formatMoney(x) }, or an arrow (x) => accounting.formatMoney(x)), as the path
+// may widen over the wrapper. Two wrappers deep: toCurrency(v) -> convert(v) -> formatMoney(v).
+const returns = (fn: string, c: string) => `(EXISTS { MATCH (zr)-[:SON {key: 'argument'}]->(${c}) WHERE zr.type = 'ReturnStatement' AND zr.file = ${fn}.file AND zr.startOffset > ${fn}.startOffset AND zr.endOffset <= ${fn}.endOffset }
+  OR EXISTS { MATCH (${fn})-[:SON {key: 'body'}]->(${c}) })`;
 const throughWrapper = `MATCH (x:CallExpression)-[:CALLS]->(fn) WHERE x.id IN $path
-MATCH (rs:ReturnStatement)${pga.argument}(c:CallExpression) WHERE rs.file = fn.file AND rs.startOffset > fn.startOffset AND rs.endOffset <= fn.endOffset`;
+MATCH (c:CallExpression) WHERE c.file = fn.file AND c.startOffset > fn.startOffset AND c.endOffset <= fn.endOffset AND ${returns("fn", "c")}`;
+const throughWrapper2 = `MATCH (x:CallExpression)-[:CALLS]->(fn) WHERE x.id IN $path
+MATCH (w:CallExpression)-[:CALLS]->(fn2) WHERE w.file = fn.file AND w.startOffset > fn.startOffset AND w.endOffset <= fn.endOffset AND ${returns("fn", "w")}
+MATCH (c:CallExpression) WHERE c.file = fn2.file AND c.startOffset > fn2.startOffset AND c.endOffset <= fn2.endOffset AND ${returns("fn2", "c")}`;
 const callName = `MATCH (c)${pga.callee}(f)
 OPTIONAL MATCH (f)${pga.property}(fp:Identifier)
 OPTIONAL MATCH (f)${pga.object}(fo)
 WITH DISTINCT c, f, fo, coalesce(fp.name, f.name) AS name`;
 /** Rows of a sanitizer `where` on the calls the value passes through, directly or in a wrapper's return. */
 const sanitizer = (where: string, text: string, extra = "") =>
-    [throughCall, throughWrapper].map((m) => `${m}\n${callName}${extra}\nWHERE ${where}\n${row("c", "'sanitizer'", text)}`).join("\nUNION\n");
+    [throughCall, throughWrapper, throughWrapper2].map((m) => `${m}\n${callName}${extra}\nWHERE ${where}\n${row("c", "'sanitizer'", text)}`).join("\nUNION\n");
 const NUMERIC = pga.list(["Number", "parseInt", "parseFloat", "toFixed", "toPrecision", "formatMoney", "formatNumber", "formatColumn"]);
 // escapeHtml, escape_html, htmlEscape, escapeMarkup, encodeHTML, sanitize, sanitizeHtml, filterXSS, ...
 const HTML = "(?i)(sanitize[a-z_]*|escape_?(html|markup|xml)|html_?(escape|encode)|encode_?html|filter_?xss)";
