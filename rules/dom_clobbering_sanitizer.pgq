@@ -64,6 +64,15 @@ WHERE p.name = 'attributes' AND q.name = 'removeAttribute' AND n.props CONTAINS 
       OR EXISTS { MATCH (d)${pga.referencedBy}(:Identifier)${pga.of.object}(zrm:MemberExpression)${pga.property}(zr:Identifier), (zrm)<-[:SON {key: 'callee'}]-(:CallExpression)
         WHERE zr.name = 'remove' })
     AND NOT EXISTS { MATCH (zf) WHERE zf.file = n.file AND ((zf.type = 'StringLiteral' AND lower(zf.value) = 'form') OR (zf.type = 'Identifier' AND zf.name = 'form' AND EXISTS { MATCH (zk)-[:SON {key: 'key'}]->(zf) WHERE zk.type = 'ObjectProperty' })) })`;
+// ... nor one whose function first removes the elements of a tag list that includes 'form' (["script", ..., "form"]
+// with removeChild/remove): a clobbering <form> is gone before the loop reads node.attributes.
+// shortcut: any such list and removal earlier in the enclosing function; upgrade to tie the list to the removed nodes
+// if a sanitizer keeps a 'form' list for another purpose.
+const formsRemoved = `NOT EXISTS { MATCH (zfa)-[:SON {key: 'elements'}]->(zff), (zrc)-[:SON {key: 'callee'}]->(zrm)-[:SON {key: 'property'}]->(zrp), (zfn)
+  WHERE zff.type = 'StringLiteral' AND lower(zff.value) = 'form' AND zfa.type = 'ArrayExpression' AND zrc.type = 'CallExpression' AND zrp.name IN ['removeChild', 'remove']
+    AND zfn.type IN ${pga.functions} AND zfn.file = n.file AND zfn.startOffset < n.startOffset AND zfn.endOffset > n.endOffset
+    AND zfa.file = n.file AND zfa.startOffset > zfn.startOffset AND zfa.endOffset < n.startOffset
+    AND zrc.file = n.file AND zrc.startOffset > zfn.startOffset AND zrc.endOffset < n.startOffset }`;
 const kind = "'removeAttribute loop over ' + o.name + '.attributes'";
 // What the parsed tree must flow into: the node itself, or what it is iterated from, as the flow has no edge from an
 // iterable to the loop variable: for (const el of doc.querySelectorAll('*')), E.forEach(el => ...),
@@ -96,7 +105,9 @@ export const sink: PGSelector = {
         // - one that removes the node itself (x.remove(), x.parentNode.removeChild(x)) when its tag is not allowed and
         //   nothing in the file allows 'form' (Bootstrap's sanitizeHtml): a clobbering <form> never gets this far.
         //   shortcut: the allowlist is checked file-wide; upgrade if a sanitizer keeps it in another file.
+        // - one that removes a tag list including 'form' first (formsRemoved).
         ...anchors.map((anchor) => ({ query: `${loop}
+  AND ${formsRemoved}
 ${anchor}` })),
     ],
 };
