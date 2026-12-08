@@ -289,5 +289,28 @@ const fixedCapture: PGCypher = {
     ),
 };
 
+// check(x) || (x = "default"): the assignment a to x (al), the || node lg and its test tst.
+const reset = `(al)<-[:SON {key: 'left'}]-(a)-[:SON {key: 'right'}]->(v), (lg)-[:SON {key: 'right'}]->(a), (lg)-[:SON {key: 'left'}]->(tst)`;
+const isReset = `a.type = 'AssignmentExpression' AND a.operator = '=' AND v.type IN ${pga.literals} AND lg.type = 'LogicalExpression' AND lg.operator = '||'`;
+const resetRow = `MATCH (zc) WHERE ${inside("zc", "tst")} AND zc.type = 'Identifier' AND zc.name = al.name
+WITH DISTINCT lg, v
+${row("lg", "'sanitizer'", `'allowlisted, else ' + ${str("v")}`)}`;
+/**
+ * check(x) || (x = "default") on the way: unless the check (which reads x) passes, the value is replaced by a fixed
+ * one (an own key of a fixed table, else a default). Either before a later x on $path (the same binding), or in a
+ * function a $path call resolves to, on one of its parameters (the path widens over the call).
+ */
+const allowlistReset: PGCypher = {
+    query: `MATCH (x) WHERE x.id IN $path AND x.type = 'Identifier'
+MATCH (x)-[:REFERS_TO]->(d)<-[:REFERS_TO]-${reset}
+WHERE ${isReset} AND a.file = x.file AND a.endOffset < x.startOffset
+${resetRow}
+UNION
+MATCH (x:CallExpression)-[:CALLS]->(fn) WHERE x.id IN $path
+MATCH (fn)-[:SON {key: 'params'}]->(d)<-[:REFERS_TO]-${reset}
+WHERE ${isReset}
+${resetRow}`,
+};
+
 /** Guards first (checks read their tests from $found), then the checks, then the sanitizers on $path. */
-export const interceptors: PGCypher[] = [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, numeric, htmlEscape, urlEncode, regexEscape, fixedCapture];
+export const interceptors: PGCypher[] = [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, numeric, htmlEscape, urlEncode, regexEscape, fixedCapture, allowlistReset];
