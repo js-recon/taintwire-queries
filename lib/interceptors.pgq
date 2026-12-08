@@ -5,17 +5,17 @@
 //
 //   guards: a condition the tainted value must pass for the sink to run. The row is the test expression,
 //           kind if | ternary | and-or | early-exit, text "must be true" / "must be false".
+//   gate:   a guard whose test has no tainted node (a user-agent flag, a feature flag, process.env): the sink runs
+//           only when it holds. Never a barrier by itself, but it explains when the sink is reachable.
 //   checks: a recognised test on the tainted value inside a guard (kind check), text such as `contains "http:"`.
 //           A check describes its own expression; a `!` around it, or the guard's polarity, still applies.
 //
+//   message-auth: inside a guard test, a read that authenticates a message (kind message-auth): x.origin or
+//           x.source (or a variable set from one), a sibling <event>.data.<field> of the source's event compared with a
+//           non-literal (a per-instance key; a literal is attacker-chosen), or that event passed to a predicate.
+//
 //   sanitizers: a call on the way to the sink ($path) that limits what the value can hold (kind sanitizer): it
 //           becomes a number, is HTML-escaped, URL-encoded or regex-escaped, or only fixed alternatives are captured.
-//
-//   message-auth: a guard that doesn't test the taint but authenticates a message: it reads x.origin or x.source
-//           (or a variable set from one), compares a sibling e.data.<field> of the source's event with a non-literal
-//           (a per-instance key; a literal is attacker-chosen), or passes that event to a predicate. Text as for guards.
-//   gate:   any other guard whose test has no tainted node (a user-agent flag, a feature flag, process.env): the
-//           sink runs only when it holds. Never a barrier by itself, but it explains when the sink is reachable.
 //
 // The walk from the guard to the sink stays in one function, so a check in an outer function doesn't count for a
 // callback that runs later.
@@ -43,36 +43,14 @@ const inside = (n: string, t: string) => `${n}.file = ${t}.file AND ${n}.startOf
 // Objects whose .origin is the page's own, not a message's.
 const NOT_EVENT = pga.list(["location", "window", "document", "self", "globalThis", "top", "parent"]);
 const ORIGIN = `zq.name IN ['origin', 'source'] AND zo.type = 'Identifier' AND NOT zo.name IN ${NOT_EVENT}`;
-// The event the source is read from: the leftmost identifier zp of $source when $source is <zp>.data...
-const event = `(zs)-[:SON*1..4]->(zp)<-[:SON {key: 'object'}]-(zd)-[:SON {key: 'property'}]->(zdp)`;
-const isEvent = `zs.id = $source AND zp.type = 'Identifier' AND zp.file = zs.file AND zp.startOffset = zs.startOffset AND zdp.name = 'data'`;
 /**
- * The row of a guard on test t whose kind is `kind` when t is tainted; otherwise message-auth when t authenticates a
- * message (see above), else gate. One OPTIONAL MATCH count per message-auth shape, each joined to t by offsets: as
- * EXISTS walks under t (in a RETURN, WITH or CASE) Ladybug ran them over the whole graph, >90s a query on a 60 MB
- * graph; this is ~1s.
+ * The row of a guard on test t: kind `kind` when t holds a tainted node, else gate. Counted with an OPTIONAL MATCH
+ * joined to t by offsets: as an EXISTS walk under t in a RETURN, WITH or CASE, Ladybug ran it over the whole graph.
  */
 const guardRow = (kind: string, text: string) => `WITH DISTINCT t, ${kind} AS gk, ${text} AS gt
 OPTIONAL MATCH (zt) WHERE zt.id IN $flow AND ${inside("zt", "t")}
 WITH t, gk, gt, count(zt) AS nt
-// x.origin / x.source
-OPTIONAL MATCH (zm)-[:SON {key: 'object'}]->(zo), (zm)-[:SON {key: 'property'}]->(zq)
-  WHERE nt = 0 AND ${inside("zm", "t")} AND zm.type = 'MemberExpression' AND ${ORIGIN}
-WITH t, gk, gt, nt, count(zm) AS n1
-// a variable set from x.origin / x.source
-OPTIONAL MATCH (zm)-[:REFERS_TO]->(zi)<-[:SON {key: 'id'}]-(zr)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'property'}]->(zq), (zn)-[:SON {key: 'object'}]->(zo)
-  WHERE nt = 0 AND ${inside("zm", "t")} AND zn.type = 'MemberExpression' AND ${ORIGIN}
-WITH t, gk, gt, nt, n1, count(zm) AS n2
-// <event>.data.<field> compared with a non-literal
-OPTIONAL MATCH (zm)-[zx:SON]->(zv)-[:SON {key: 'object'}]->(zvd)-[:SON {key: 'object'}]->(zo), (zvd)-[:SON {key: 'property'}]->(zq), (zm)-[zy:SON]->(zl), ${event}
-  WHERE nt = 0 AND ${isEvent} AND ${inside("zm", "t")} AND zm.operator IN ['===', '==', '!==', '!='] AND zx.key IN ['left', 'right'] AND zy.key IN ['left', 'right']
-    AND zx.key <> zy.key AND zo.type = 'Identifier' AND zo.name = zp.name AND zq.name = 'data' AND NOT zl.type IN ${pga.literals}
-WITH t, gk, gt, nt, n1, n2, count(zm) AS n3
-// <event> passed to a predicate
-OPTIONAL MATCH (zm)-[:SON {key: 'arguments'}]->(zo), ${event}
-  WHERE nt = 0 AND ${isEvent} AND ${inside("zm", "t")} AND zm.type = 'CallExpression' AND zo.type = 'Identifier' AND zo.name = zp.name
-WITH t, gk, gt, nt, n1, n2, n3, count(zm) AS n4
-${row("t", "CASE WHEN nt > 0 THEN gk WHEN n1 + n2 + n3 + n4 > 0 THEN 'message-auth' ELSE 'gate' END", "gt")}`;
+${row("t", "CASE WHEN nt > 0 THEN gk ELSE 'gate' END", "gt")}`;
 const exits = pga.list(["ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"]);
 
 /** if (t) sink / t ? sink : x, and their else branches (tainted t, else message-auth or gate). */
@@ -232,6 +210,32 @@ WHERE ${inFlow("o")} AND o.type IN ['Identifier', 'MemberExpression']
 ${row("o", "'check'", "'is truthy'")}`,
 };
 
+// The event the source is read from: the leftmost identifier zp of $source when $source is <zp>.data...
+const event = `(zs)-[:SON*1..4]->(zp)<-[:SON {key: 'object'}]-(zd)-[:SON {key: 'property'}]->(zdp)`;
+const isEvent = `zs.id = $source AND zp.type = 'Identifier' AND zp.file = zs.file AND zp.startOffset = zs.startOffset AND zdp.name = 'data'`;
+/** A guard test that authenticates a message (see message-auth above), one row per read. */
+const messageAuth: PGCypher = {
+    query: `MATCH ${inGuard("zm", "MemberExpression")}
+MATCH (zm)-[:SON {key: 'property'}]->(zq), (zm)-[:SON {key: 'object'}]->(zo) WHERE ${ORIGIN}
+${row("zm", "'message-auth'", "'reads ' + zo.name + '.' + zq.name")}
+UNION
+MATCH ${inGuard("zm", "Identifier")}
+MATCH (zm)-[:REFERS_TO]->(zi)<-[:SON {key: 'id'}]-(zr)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'property'}]->(zq), (zn)-[:SON {key: 'object'}]->(zo)
+WHERE zn.type = 'MemberExpression' AND ${ORIGIN}
+${row("zm", "'message-auth'", "'reads ' + zo.name + '.' + zq.name")}
+UNION
+MATCH ${inGuard("zm", "BinaryExpression")}
+MATCH (zm)-[zx:SON]->(zv)-[:SON {key: 'object'}]->(zvd)-[:SON {key: 'object'}]->(zo), (zvd)-[:SON {key: 'property'}]->(zq), (zv)-[:SON {key: 'property'}]->(zf), (zm)-[zy:SON]->(zl), ${event}
+WHERE ${isEvent} AND zm.operator IN ['===', '==', '!==', '!='] AND zx.key IN ['left', 'right'] AND zy.key IN ['left', 'right'] AND zx.key <> zy.key
+  AND zo.type = 'Identifier' AND zo.name = zp.name AND zq.name = 'data' AND NOT zl.type IN ${pga.literals}
+${row("zm", "'message-auth'", "'compares ' + zo.name + '.data.' + coalesce(zf.name, 'a computed key') + ' with a non-literal'")}
+UNION
+MATCH ${inGuard("zm", "CallExpression")}
+MATCH (zm)-[:SON {key: 'arguments'}]->(zo), (zm)-[:SON {key: 'callee'}]->(zc), ${event}
+WHERE ${isEvent} AND zo.type = 'Identifier' AND zo.name = zp.name
+${row("zm", "'message-auth'", "'passes ' + zo.name + ' to ' + coalesce(zc.name, 'a call')")}`,
+};
+
 // A call c the value passes through: on $path itself, or between two consecutive $path nodes (x inside c inside y),
 // where the flow jumped over it (an argument widened to the return that wraps the call). Anchored on $path: offsets
 // only, label-free except c.
@@ -313,4 +317,4 @@ ${resetRow}`,
 };
 
 /** Guards first (checks read their tests from $found), then the checks, then the sanitizers on $path. */
-export const interceptors: PGCypher[] = [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, numeric, htmlEscape, urlEncode, regexEscape, fixedCapture, allowlistReset];
+export const interceptors: PGCypher[] = [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, messageAuth, numeric, htmlEscape, urlEncode, regexEscape, fixedCapture, allowlistReset];

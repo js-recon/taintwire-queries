@@ -1,1 +1,1 @@
-["gate: must be true", "message-auth: must be true"]
+["gate: must be true", "message-auth: reads t.origin"]
