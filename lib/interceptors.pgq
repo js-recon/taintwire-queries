@@ -42,7 +42,7 @@ const row = (n: string, kind: string, text: string) =>
 const inside = (n: string, t: string) => `${n}.file = ${t}.file AND ${n}.startOffset >= ${t}.startOffset AND ${n}.endOffset <= ${t}.endOffset`;
 // Objects whose .origin is the page's own, not a message's.
 const NOT_EVENT = pga.list(["location", "window", "document", "self", "globalThis", "top", "parent"]);
-const ORIGIN = `zq.name IN ['origin', 'source'] AND zo.type = 'Identifier' AND NOT zo.name IN ${NOT_EVENT}`;
+const ORIGIN = `zq.name IN ['origin', 'source'] AND NOT zo.name IN ${NOT_EVENT}`;
 /**
  * The row of a guard on test t: kind `kind` when t holds a tainted node, else gate. Counted with an OPTIONAL MATCH
  * joined to t by offsets: as an EXISTS walk under t in a RETURN, WITH or CASE, Ladybug ran it over the whole graph.
@@ -211,28 +211,32 @@ ${row("o", "'check'", "'is truthy'")}`,
 };
 
 // The event the source is read from: the leftmost identifier zp of $source when $source is <zp>.data...
-const event = `(zs)-[:SON*1..4]->(zp)<-[:SON {key: 'object'}]-(zd)-[:SON {key: 'property'}]->(zdp)`;
-const isEvent = `zs.id = $source AND zp.type = 'Identifier' AND zp.file = zs.file AND zp.startOffset = zs.startOffset AND zdp.name = 'data'`;
+const event = `(zs)-[:SON*1..4]->(zp:Identifier)<-[:SON {key: 'object'}]-(zd:MemberExpression)-[:SON {key: 'property'}]->(zdp:Identifier)`;
+const isEvent = `zs.id = $source AND zp.file = zs.file AND zp.startOffset = zs.startOffset AND zdp.name = 'data'`;
+// Joined to the guard test zg by offsets, with labelled patterns: unlabelled, Ladybug matched the edges over the whole
+// graph (40s+ a query on a 1 MB bundle; labelled, ~0.6s).
+const inTest = (n: string) => `${n}.file = zg.file AND ${n}.startOffset >= zg.startOffset AND ${n}.endOffset <= zg.endOffset`;
 /** A guard test that authenticates a message (see message-auth above), one row per read. */
 const messageAuth: PGCypher = {
-    query: `MATCH ${inGuard("zm", "MemberExpression")}
-MATCH (zm)-[:SON {key: 'property'}]->(zq), (zm)-[:SON {key: 'object'}]->(zo) WHERE ${ORIGIN}
+    query: `MATCH (zg) WHERE zg.id IN $found
+MATCH (zm:MemberExpression)-[:SON {key: 'property'}]->(zq:Identifier), (zm)-[:SON {key: 'object'}]->(zo:Identifier)
+WHERE ${inTest("zm")} AND ${ORIGIN}
 ${row("zm", "'message-auth'", "'reads ' + zo.name + '.' + zq.name")}
 UNION
-MATCH ${inGuard("zm", "Identifier")}
-MATCH (zm)-[:REFERS_TO]->(zi)<-[:SON {key: 'id'}]-(zr)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'property'}]->(zq), (zn)-[:SON {key: 'object'}]->(zo)
-WHERE zn.type = 'MemberExpression' AND ${ORIGIN}
+MATCH (zg) WHERE zg.id IN $found
+MATCH (zm:Identifier)-[:REFERS_TO]->(zi:Identifier)<-[:SON {key: 'id'}]-(zr:VariableDeclarator)-[:SON {key: 'init'}]->(zn:MemberExpression)-[:SON {key: 'property'}]->(zq:Identifier), (zn)-[:SON {key: 'object'}]->(zo:Identifier)
+WHERE ${inTest("zm")} AND ${ORIGIN}
 ${row("zm", "'message-auth'", "'reads ' + zo.name + '.' + zq.name")}
 UNION
-MATCH ${inGuard("zm", "BinaryExpression")}
-MATCH (zm)-[zx:SON]->(zv)-[:SON {key: 'object'}]->(zvd)-[:SON {key: 'object'}]->(zo), (zvd)-[:SON {key: 'property'}]->(zq), (zv)-[:SON {key: 'property'}]->(zf), (zm)-[zy:SON]->(zl), ${event}
-WHERE ${isEvent} AND zm.operator IN ['===', '==', '!==', '!='] AND zx.key IN ['left', 'right'] AND zy.key IN ['left', 'right'] AND zx.key <> zy.key
-  AND zo.type = 'Identifier' AND zo.name = zp.name AND zq.name = 'data' AND NOT zl.type IN ${pga.literals}
-${row("zm", "'message-auth'", "'compares ' + zo.name + '.data.' + coalesce(zf.name, 'a computed key') + ' with a non-literal'")}
+MATCH (zg) WHERE zg.id IN $found
+MATCH (zm:BinaryExpression)-[zx:SON]->(zv:MemberExpression)-[:SON {key: 'object'}]->(zvd:MemberExpression)-[:SON {key: 'object'}]->(zo:Identifier), (zvd)-[:SON {key: 'property'}]->(zq:Identifier), (zv)-[:SON {key: 'property'}]->(zf:Identifier), (zm)-[zy:SON]->(zl), ${event}
+WHERE ${inTest("zm")} AND ${isEvent} AND zm.operator IN ['===', '==', '!==', '!='] AND zx.key IN ['left', 'right'] AND zy.key IN ['left', 'right'] AND zx.key <> zy.key
+  AND zo.name = zp.name AND zq.name = 'data' AND NOT zl.type IN ${pga.literals}
+${row("zm", "'message-auth'", "'compares ' + zo.name + '.data.' + zf.name + ' with a non-literal'")}
 UNION
-MATCH ${inGuard("zm", "CallExpression")}
-MATCH (zm)-[:SON {key: 'arguments'}]->(zo), (zm)-[:SON {key: 'callee'}]->(zc), ${event}
-WHERE ${isEvent} AND zo.type = 'Identifier' AND zo.name = zp.name
+MATCH (zg) WHERE zg.id IN $found
+MATCH (zm:CallExpression)-[:SON {key: 'arguments'}]->(zo:Identifier), (zm)-[:SON {key: 'callee'}]->(zc), ${event}
+WHERE ${inTest("zm")} AND ${isEvent} AND zo.name = zp.name
 ${row("zm", "'message-auth'", "'passes ' + zo.name + ' to ' + coalesce(zc.name, 'a call')")}`,
 };
 
@@ -294,9 +298,9 @@ const fixedCapture: PGCypher = {
 };
 
 // check(x) || (x = "default"): the assignment a to x (al), the || node lg and its test tst.
-const reset = `(al)<-[:SON {key: 'left'}]-(a)-[:SON {key: 'right'}]->(v), (lg)-[:SON {key: 'right'}]->(a), (lg)-[:SON {key: 'left'}]->(tst)`;
-const isReset = `a.type = 'AssignmentExpression' AND a.operator = '=' AND v.type IN ${pga.literals} AND lg.type = 'LogicalExpression' AND lg.operator = '||'`;
-const resetRow = `MATCH (zc) WHERE ${inside("zc", "tst")} AND zc.type = 'Identifier' AND zc.name = al.name
+const reset = `(al:Identifier)<-[:SON {key: 'left'}]-(a:AssignmentExpression)-[:SON {key: 'right'}]->(v), (lg:LogicalExpression)-[:SON {key: 'right'}]->(a), (lg)-[:SON {key: 'left'}]->(tst)`;
+const isReset = `a.operator = '=' AND v.type IN ${pga.literals} AND lg.operator = '||'`;
+const resetRow = `MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
 WITH DISTINCT lg, v
 ${row("lg", "'sanitizer'", `'allowlisted, else ' + ${str("v")}`)}`;
 /**
@@ -305,14 +309,13 @@ ${row("lg", "'sanitizer'", `'allowlisted, else ' + ${str("v")}`)}`;
  * function a $path call resolves to, on one of its parameters (the path widens over the call).
  */
 const allowlistReset: PGCypher = {
-    query: `MATCH (x) WHERE x.id IN $path AND x.type = 'Identifier'
-MATCH (x)-[:REFERS_TO]->(d)<-[:REFERS_TO]-${reset}
-WHERE ${isReset} AND a.file = x.file AND a.endOffset < x.startOffset
+    query: `MATCH (x:Identifier)-[:REFERS_TO]->(d:Identifier)<-[:REFERS_TO]-${reset}
+WHERE x.id IN $path
+  AND ${isReset} AND a.file = x.file AND a.endOffset < x.startOffset
 ${resetRow}
 UNION
-MATCH (x:CallExpression)-[:CALLS]->(fn) WHERE x.id IN $path
-MATCH (fn)-[:SON {key: 'params'}]->(d)<-[:REFERS_TO]-${reset}
-WHERE ${isReset}
+MATCH (x:CallExpression)-[:CALLS]->(fn)-[:SON {key: 'params'}]->(d:Identifier)<-[:REFERS_TO]-${reset}
+WHERE x.id IN $path AND ${isReset}
 ${resetRow}`,
 };
 
