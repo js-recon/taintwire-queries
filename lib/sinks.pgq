@@ -331,8 +331,10 @@ ${pga.ret("'obj[key][k]='")}` },
     { query: `MATCH (w:AssignmentExpression)${pga.left}(l:Identifier), (w)${pga.right}(asg:AssignmentExpression)${pga.left}(m1:MemberExpression)${pga.object}(o:Identifier), (m1)${pga.property}(n)
 WHERE m1.props CONTAINS '"computed":true' AND o.name = l.name AND NOT n.type IN ${pga.literals} AND NOT ${numericKey("n")}
 ${pga.ret("'cur=cur[key]='")}` },
-    // cursor walk (lodash-set style): cur = cur[k] somewhere in the file, then cur[key] = v
-    { query: `MATCH (asg:AssignmentExpression)${pga.left}(m1:MemberExpression)${pga.object}(o:Identifier), (m1)${pga.property}(n), (w:AssignmentExpression)${pga.left}(l:Identifier), (w)${pga.right}(r:MemberExpression)${pga.object}(ro:Identifier)
+    // cursor walk (lodash-set style): cur = cur[k], then cur[key] = v, on one binding (minified bundles reuse names, so
+    // a flat r[key] = v on a fresh {} is not paired with another function's r = r[x])
+    { query: `MATCH (asg:AssignmentExpression)${pga.left}(m1:MemberExpression)${pga.object}(o:Identifier), (m1)${pga.property}(n), (w:AssignmentExpression)${pga.left}(l:Identifier), (w)${pga.right}(r:MemberExpression)${pga.object}(ro:Identifier),
+  (o)-[:REFERS_TO]->(cd)<-[:REFERS_TO]-(l), (ro)-[:REFERS_TO]->(cd)
 WHERE m1.props CONTAINS '"computed":true' AND r.props CONTAINS '"computed":true' AND l.name = o.name AND ro.name = o.name AND w.file = asg.file AND NOT n.type IN ${pga.literals} AND NOT ${numericKey("n")}
 ${pga.ret("'cur=cur[k];cur[key]='")}` },
     { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n)
