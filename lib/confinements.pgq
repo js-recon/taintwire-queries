@@ -239,7 +239,7 @@ ${ownTargetVia("MATCH (o)-[:REFERS_TO]->(od)<-[:SON {key: 'id'}]-(odv)-[:SON {ke
 /**
  * x.hostname / x.host / x.origin read off a $path node x that carries the page's own URL: the source is location.href,
  * document.URL/documentURI/baseURI or the location object, and before the read the value only moves through names,
- * returns, calls into a function (not a call it is an argument of) and new URL(). On the real site the attacker
+ * returns, calls into a function (not a call that holds a $path node: an argument or a method's receiver) and new URL(). On the real site the attacker
  * can't choose it. A URL built from a parameter (new URL(q).hostname) has a member read or argument call first.
  */
 const ownHost: PGCypher = {
@@ -253,7 +253,7 @@ MATCH (hn) WHERE hn.id = list_extract($path, hpos + 1) AND ${within("h", "hn")}
 OPTIONAL MATCH (z) WHERE z.id IN $path AND z.id <> s.id AND list_position($path, z.id) < hpos
   AND NOT (z.type IN ['Identifier', 'VariableDeclarator', 'AssignmentExpression', 'ReturnStatement', 'AwaitExpression', 'LogicalExpression', 'ConditionalExpression', 'ArrowFunctionExpression', 'FunctionDeclaration', 'FunctionExpression']
     OR (z.type = 'NewExpression' AND EXISTS { MATCH (z)-[:SON {key: 'callee'}]->(zf) WHERE zf.name = 'URL' })
-    OR (z.type = 'CallExpression' AND NOT EXISTS { MATCH (zs) WHERE zs.id = s.id AND ${within("zs", "z")} }))
+    OR (z.type = 'CallExpression' AND NOT EXISTS { MATCH (zs) WHERE zs.id IN $path AND zs.id <> z.id AND ${within("zs", "z")} }))
 WITH h, hp, count(z) AS bad
 WHERE bad = 0
 RETURN h.id AS id, 'host' AS kind, 'this page ' + hp.name AS text, ${pga.loc("h")}`,
