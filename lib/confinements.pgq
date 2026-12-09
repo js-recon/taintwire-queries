@@ -11,6 +11,8 @@
 //             "https://host/", location.origin + "/", location.protocol + "//" + location.host + location.pathname
 //   selector  a $()/jQuery() string whose first non-space character is fixed and not "<", or location.hash itself
 //             (always "#..."). jQuery >= 1.9 parses HTML only from a string that starts with "<".
+//   host      the value is read as .hostname/.host/.origin off the page's own URL (location.href, document.URL,
+//             new URL(location)), so it is this page's host, not one the attacker picks
 //   sink      the sink API confines the value: history.pushState/replaceState (same-origin URLs only, the browser
 //             throws otherwise) and postMessage(v, origin) with a pinned origin
 //
@@ -19,7 +21,7 @@
 // ordered by offset, and turned into a "shape": fixed strings as they are, an untainted dynamic part as "§" (a few
 // known ones as what they always look like: x.pathname is "/§", location.origin "§://§", x.protocol "§:"), and the
 // first tainted part as a marker: "⊕" for encodeURIComponent(...) (no "/", "\", ":", "<", "?" or "#" can come out),
-// "⓪" for parseInt/parseFloat/Number(...), "◆" for anything else. Each kind is then a regex on the shape up to the
+// "⓪" for parseInt/parseFloat/Number(...), "?⊕" for a qs-style stringify(o, {addQueryPrefix: true}), "◆" for anything else. Each kind is then a regex on the shape up to the
 // marker (a raw location.search / location.hash part is "?◇" / "#◇": it is always "" or starts with that
 // character). A tainted part is one that holds a $flow node, so a prefix part tainted by the same source ends the prefix.
 import type { PGCypher } from "@js-recon/taintwire";
@@ -74,6 +76,17 @@ OPTIONAL MATCH (pa)-[:SON {key: 'property'}]->(paq), (pa)-[:SON {key: 'object'}]
 OPTIONAL MATCH (pao)-[:SON {key: 'property'}]->(paol)
 OPTIONAL MATCH (p)-[:SON {key: 'left'}]->(pl)-[:SON {key: 'property'}]->(plq), (pl)-[:SON {key: 'object'}]->(plo)
 OPTIONAL MATCH (p)-[:SON {key: 'right'}]->(pr)
+// a qs-style stringify(obj, {addQueryPrefix: true | !0}): "" or "?" and encoded pairs
+OPTIONAL MATCH (p)-[pqa:SON {key: 'arguments'}]->(pqo)-[:SON {key: 'properties'}]->(pqp)-[:SON {key: 'key'}]->(pqk) WHERE pqa.idx = 1 AND pqk.name = 'addQueryPrefix'
+OPTIONAL MATCH (pqp)-[:SON {key: 'value'}]->(pqv)
+OPTIONAL MATCH (pqv)-[:SON {key: 'argument'}]->(pqva)
+// the same ternary behind a name: o = "" === location.search ? "" : location.search
+OPTIONAL MATCH (pdi)-[:SON {key: 'consequent'}]->(pdc)
+OPTIONAL MATCH (pdc)-[:SON {key: 'property'}]->(pdcq), (pdc)-[:SON {key: 'object'}]->(pdco)
+OPTIONAL MATCH (pdco)-[:SON {key: 'property'}]->(pdcol)
+OPTIONAL MATCH (pdi)-[:SON {key: 'alternate'}]->(pda)
+OPTIONAL MATCH (pda)-[:SON {key: 'property'}]->(pdaq), (pda)-[:SON {key: 'object'}]->(pdao)
+OPTIONAL MATCH (pdao)-[:SON {key: 'property'}]->(pdaol)
 // A part is tainted when a $flow node is inside it: every row of a tainted part has a zt, an untainted one has
 // only the null row.
 OPTIONAL MATCH (zt) WHERE zt.id IN $flow AND ${within("zt", "p")}
@@ -84,12 +97,18 @@ OPTIONAL MATCH (zt) WHERE zt.id IN $flow AND ${within("zt", "p")}
 WITH c.id AS cid, c.file AS file, c.line AS line, c.col AS col, lpad(cast(p.startOffset, 'STRING'), 10, '0') + '|' + CASE
     WHEN zt IS NOT NULL AND p.type = 'CallExpression' AND pf.name = 'encodeURIComponent' THEN '⊕'
     WHEN zt IS NOT NULL AND p.type = 'CallExpression' AND ${oneOf("pf.name", ["parseInt", "parseFloat", "Number"])} THEN '⓪'
+    WHEN zt IS NOT NULL AND p.type = 'CallExpression' AND pqk.name = 'addQueryPrefix' AND ((pqv.type = 'BooleanLiteral' AND cast(pqv.value, 'STRING') = 'true')
+      OR (pqv.type = 'UnaryExpression' AND pqv.operator = '!' AND pqva.type = 'NumericLiteral' AND cast(pqva.value, 'STRING') = '0')) THEN '?⊕'
     WHEN zt IS NOT NULL AND p.type = 'MemberExpression' AND ${oneOf("pq.name", ["search", "hash"])} AND (coalesce(po.name, '') = 'location' OR coalesce(pol.name, '') = 'location') THEN CASE pq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
     WHEN zt IS NOT NULL AND p.type = 'Identifier' AND pdi.type = 'MemberExpression' AND ${oneOf("pdq.name", ["search", "hash"])} AND (coalesce(pdo.name, '') = 'location' OR coalesce(pdol.name, '') = 'location') THEN CASE pdq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
     WHEN zt IS NOT NULL AND p.type = 'ConditionalExpression' AND ${oneOf("pcq.name", ["search", "hash"])} AND (coalesce(pco.name, '') = 'location' OR coalesce(pcol.name, '') = 'location')
       AND ((pa.type = 'StringLiteral' AND pa.value = '') OR coalesce(paq.name, '') = pcq.name) THEN CASE pcq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
     WHEN zt IS NOT NULL AND p.type = 'ConditionalExpression' AND ${oneOf("paq.name", ["search", "hash"])} AND (coalesce(pao.name, '') = 'location' OR coalesce(paol.name, '') = 'location') AND pc0.type = 'StringLiteral' AND pc0.value = ''
       THEN CASE paq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
+    WHEN zt IS NOT NULL AND p.type = 'Identifier' AND pdi.type = 'ConditionalExpression' AND ${oneOf("pdcq.name", ["search", "hash"])} AND (coalesce(pdco.name, '') = 'location' OR coalesce(pdcol.name, '') = 'location')
+      AND ((pda.type = 'StringLiteral' AND pda.value = '') OR coalesce(pdaq.name, '') = pdcq.name) THEN CASE pdcq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
+    WHEN zt IS NOT NULL AND p.type = 'Identifier' AND pdi.type = 'ConditionalExpression' AND ${oneOf("pdaq.name", ["search", "hash"])} AND (coalesce(pdao.name, '') = 'location' OR coalesce(pdaol.name, '') = 'location') AND pdc.type = 'StringLiteral' AND pdc.value = ''
+      THEN CASE pdaq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
     WHEN zt IS NOT NULL AND p.type = 'LogicalExpression' AND p.operator = '||' AND ${oneOf("plq.name", ["search", "hash"])} AND coalesce(plo.name, '') = 'location'
       AND pr.type = 'StringLiteral' AND pr.value = '' THEN CASE plq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
     WHEN zt IS NOT NULL THEN '◆'
@@ -216,6 +235,31 @@ const ownTarget: PGCypher = {
 UNION
 ${ownTargetVia("MATCH (o)-[:REFERS_TO]->(od)<-[:SON {key: 'id'}]-(odv)-[:SON {key: 'init'}]->(t)")}`,
 };
+
+/**
+ * x.hostname / x.host / x.origin read off a $path node x that carries the page's own URL: the source is location.href,
+ * document.URL/documentURI/baseURI or the location object, and before the read the value only moves through names,
+ * returns, calls into a function (not a call it is an argument of) and new URL(). On the real site the attacker
+ * can't choose it. A URL built from a parameter (new URL(q).hostname) has a member read or argument call first.
+ */
+const ownHost: PGCypher = {
+    query: `MATCH (s) WHERE s.id = $source
+  AND (EXISTS { MATCH (s)-[:SON {key: 'property'}]->(sp) WHERE sp.name IN ['href', 'URL', 'documentURI', 'baseURI'] } OR ${pga.named("s", "location", "sl")})
+MATCH (h:MemberExpression)-[:SON {key: 'property'}]->(hp:Identifier), (h)-[:SON {key: 'object'}]->(ho)
+WHERE ho.id IN $path AND hp.name IN ['hostname', 'host', 'origin']
+WITH s, h, hp, list_position($path, ho.id) AS hpos
+// the flow goes on through the read: the next node on $path is h or holds it (a template or || around it)
+MATCH (hn) WHERE hn.id = list_extract($path, hpos + 1) AND ${within("h", "hn")}
+OPTIONAL MATCH (z) WHERE z.id IN $path AND z.id <> s.id AND list_position($path, z.id) < hpos
+  AND NOT (z.type IN ['Identifier', 'VariableDeclarator', 'AssignmentExpression', 'ReturnStatement', 'AwaitExpression', 'LogicalExpression', 'ConditionalExpression', 'ArrowFunctionExpression', 'FunctionDeclaration', 'FunctionExpression']
+    OR (z.type = 'NewExpression' AND EXISTS { MATCH (z)-[:SON {key: 'callee'}]->(zf) WHERE zf.name = 'URL' })
+    OR (z.type = 'CallExpression' AND NOT EXISTS { MATCH (zs) WHERE zs.id = s.id AND ${within("zs", "z")} }))
+WITH h, hp, count(z) AS bad
+WHERE bad = 0
+RETURN h.id AS id, 'host' AS kind, 'this page ' + hp.name AS text, ${pga.loc("h")}`,
+};
+/** HTML and other non-URL sinks: a value that is only the page's own host. */
+export const hostConfinements: PGCypher[] = [ownHost];
 
 /** URL sinks (navigation, links, requests, history): where in the URL the value lands, and sinks that confine it. */
 export const confinements: PGCypher[] = [urlPosition, historySink, pinnedPostMessage, ownTarget];

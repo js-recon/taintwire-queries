@@ -3,11 +3,13 @@ import { urlRead, windowName } from "../lib/sources.pgq";
 import { htmlSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { hostConfinements } from "../lib/confinements.pgq";
 
 /** URL-derived value reaches an HTML sink */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
+    confinements: hostConfinements,
     from: [urlRead, windowName],
     mode: "deep",
     maxHops: 8,
