@@ -1,12 +1,12 @@
 [
+    "fragment: after \"/…#\" [barrier]",
+    "origin: after \"https://…/…\", in location.search [barrier]",
+    "path: after \"/\", URI-component encoded [barrier]",
+    "path: after \"/\", as a number [barrier]",
+    "path: after \"/app/\" [barrier]",
     "path: after \"/article/…\", in location.search",
+    "path: after \"/login?redirect=\" [barrier]",
     "query: after \"/article/…\", in location.search",
-    "path: after \"/login?redirect=\"",
-    "query: after \"/login?redirect=\"",
-    "fragment: after \"/…#\"",
-    "origin: after \"https://…/…\", in location.search",
-    "query: after \"https://…/…\", in location.search",
-    "path: after \"/\", as a number",
-    "path: after \"/\", URI-component encoded",
-    "path: after \"/app/\""
+    "query: after \"/login?redirect=\" [barrier]",
+    "query: after \"https://…/…\", in location.search [barrier]"
 ]

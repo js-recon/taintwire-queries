@@ -26,6 +26,12 @@
 // character). A tainted part is one that holds a $flow node, so a prefix part tainted by the same source ends the prefix.
 import type { PGCypher } from "@js-recon/taintwire";
 import { pga } from "./pga.pgq";
+import { type Kind, RESOURCE, kindBarrier, resourceSink } from "./barriers.pgq";
+
+/** `, <expr> AS barrier`, or nothing when the expression is NULL (the row is an annotation only). */
+const barrier = (expr: string) => (expr === "NULL" ? "" : `, ${expr} AS barrier`);
+/** The barrier of a row whose kind is the literal `kind`: its reason when `kinds` has it. */
+const literalBarrier = (kind: Kind, kinds: Kind[]) => barrier(kindBarrier(`'${kind}'`, kinds.filter((k) => k === kind)));
 
 const within = (n: string, c: string) =>
     `${n}.file = ${c}.file AND ${n}.startOffset >= ${c}.startOffset AND ${n}.endOffset <= ${c}.endOffset`;
@@ -155,13 +161,23 @@ const urlSink = `MATCH (k) WHERE k.id = $sink
     WHERE zc.type = 'CallExpression' AND (zf.name IN ${pga.list(CODE_CALLS)} OR EXISTS { MATCH (zf)-[:SON {key: 'property'}]->(zp) WHERE zp.name IN ${pga.list(CODE_CALLS)} }) }
 WITH DISTINCT k`;
 
-/** path / query / fragment / origin at the last string join on the path. */
-const urlPosition: PGCypher = {
-    query: `${shape(urlSink)}
+/**
+ * path / query / fragment / origin at the last string join on the path. `kinds` are a barrier for the rule, except
+ * that on a resource URL (src, data) only the fragment is: a fixed host still serves what the path or query picks.
+ */
+const urlPosition = (kinds: Kind[]): PGCypher => {
+    const onResource = kinds.filter((k) => RESOURCE.includes(k));
+    const why =
+        onResource.length === kinds.length
+            ? kindBarrier("kind", kinds)
+            : `CASE WHEN ${resourceSink} THEN ${kindBarrier("kind", onResource)} ELSE ${kindBarrier("kind", kinds)} END`;
+    return {
+        query: `${shape(urlSink)}
 UNWIND ${pga.list(URL_KINDS.map(([k]) => k))} AS kind
 WITH cid, file, line, col, pre, mark, fixed, within, kind
 WHERE ${URL_KINDS.map(([k, re]) => `(kind = '${k}' AND regexp_full_match(pre, '${re}'))`).join("\n   OR ")}
-RETURN cid AS id, kind, ${text} AS text, file, line, col`,
+RETURN cid AS id, kind, ${text} AS text${barrier(why)}, file, line, col`,
+    };
 };
 
 /** The sink is the first argument of $()/jQuery(). */
@@ -171,27 +187,27 @@ WHERE zc.type = 'CallExpression' AND za.idx = 0 AND zf.type = 'Identifier' AND z
 WITH DISTINCT k`;
 
 /** A $()/jQuery() string whose first non-space character is fixed and not "<". */
-const selectorPosition: PGCypher = {
+const selectorPosition = (kinds: Kind[]): PGCypher => ({
     query: `${shape(jquerySink)}
 WHERE regexp_full_match(pre, '[${JS_SPACE}]*[^<${JS_SPACE}${NOT_FIXED}].*')
-RETURN cid AS id, 'selector' AS kind, ${text} + ', not "<": a selector on jQuery >= 1.9' AS text, file, line, col`,
-};
+RETURN cid AS id, 'selector' AS kind, ${text} + ', not "<": a selector on jQuery >= 1.9' AS text${literalBarrier("selector", kinds)}, file, line, col`,
+});
 
 /** $(location.hash): the value is always "" or "#...", and nothing on the path changes it. */
-const hashSelector: PGCypher = {
+const hashSelector = (kinds: Kind[]): PGCypher => ({
     query: `${jquerySink}
 MATCH (s)-[:SON {key: 'property'}]->(sp) WHERE s.id = $source AND s.type = 'MemberExpression' AND sp.name = 'hash'
   AND NOT EXISTS { MATCH (z) WHERE z.id IN $path AND z.id <> s.id AND NOT z.type IN ['Identifier', 'VariableDeclarator', 'AssignmentExpression'] }
-RETURN k.id AS id, 'selector' AS kind, 'location.hash, starts with "#": a selector on jQuery >= 1.9' AS text, ${pga.loc("k")}`,
-};
+RETURN k.id AS id, 'selector' AS kind, 'location.hash, starts with "#": a selector on jQuery >= 1.9' AS text${literalBarrier("selector", kinds)}, ${pga.loc("k")}`,
+});
 
 /** history.pushState/replaceState(state, title, v): the browser throws on a URL of another origin. */
-const historySink: PGCypher = {
+const historySink = (kinds: Kind[]): PGCypher => ({
     query: `MATCH (k) WHERE k.id = $sink
 MATCH (c)-[a:SON {key: 'arguments'}]->(k), (c)-[:SON {key: 'callee'}]->(m)-[:SON {key: 'property'}]->(p)
 WHERE c.type = 'CallExpression' AND a.idx = 2 AND m.type = 'MemberExpression' AND p.name IN ['pushState', 'replaceState']
-RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text, ${pga.loc("c")}`,
-};
+RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text${literalBarrier("sink", kinds)}, ${pga.loc("c")}`,
+});
 
 /**
  * x.postMessage(v, origin) with the tainted value in v and an untainted, pinned origin: a literal other than "*",
@@ -199,7 +215,7 @@ RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text, $
  * new URL(u, base).origin). e.origin is not pinned: in a message handler it is whoever sent the message. A host
  * must end the target (protocol + "//" + location.host): "https://" + location.host + ".evil.example" is another host.
  */
-const pinnedPostMessage: PGCypher = {
+const pinnedPostMessage = (kinds: Kind[]): PGCypher => ({
     query: `MATCH (k) WHERE k.id = $sink
 MATCH (c)-[a0:SON {key: 'arguments'}]->(d), (c)-[a1:SON {key: 'arguments'}]->(o), (c)-[:SON {key: 'callee'}]->(m)-[:SON {key: 'property'}]->(p)
 WHERE c.type = 'CallExpression' AND a0.idx = 0 AND a1.idx = 1 AND m.type = 'MemberExpression' AND p.name = 'postMessage' AND ${within("k", "d")}
@@ -208,8 +224,8 @@ WHERE c.type = 'CallExpression' AND a0.idx = 0 AND a1.idx = 1 AND m.type = 'Memb
     OR EXISTS { MATCH (zm)-[:SON {key: 'property'}]->(zq), (zm)-[:SON {key: 'object'}]->(zo)
       WHERE ${within("zm", "o")} AND zm.type = 'MemberExpression' AND zq.name IN ['origin', 'host']
         AND (zm.id = o.id OR (zq.name = 'host' AND EXISTS { MATCH (o)-[:SON {key: 'right'}]->(zr) WHERE zr.id = zm.id })) AND ${ownObject("zo")} AND (zq.name = 'origin' OR ${pga.named("zo", "location", "zl")}) })
-RETURN c.id AS id, 'sink' AS kind, CASE WHEN o.type = 'StringLiteral' THEN 'postMessage only to "' + o.value + '"' ELSE 'postMessage only to a fixed origin' END AS text, ${pga.loc("c")}`,
-};
+RETURN c.id AS id, 'sink' AS kind, CASE WHEN o.type = 'StringLiteral' THEN 'postMessage only to "' + o.value + '"' ELSE 'postMessage only to a fixed origin' END AS text${literalBarrier("sink", kinds)}, ${pga.loc("c")}`,
+});
 
 /**
  * x.postMessage(v, target) whose target only takes its origin from a URL the attacker can't move off this page:
@@ -219,7 +235,7 @@ RETURN c.id AS id, 'sink' AS kind, CASE WHEN o.type = 'StringLiteral' THEN 'post
  * name, and $flow only holds this finding's source. Upgrade when confinements can see every source. These hold even when the
  * finding's source is that location.href: the tainted value may be the target itself, or in v.
  */
-const ownTargetVia = (bind: string) => `MATCH (k) WHERE k.id = $sink
+const ownTargetVia = (bind: string, kinds: Kind[]) => `MATCH (k) WHERE k.id = $sink
 MATCH (c)-[a1:SON {key: 'arguments'}]->(o), (c)-[:SON {key: 'callee'}]->(m)-[:SON {key: 'property'}]->(p)
 WHERE c.type = 'CallExpression' AND a1.idx = 1 AND m.type = 'MemberExpression' AND p.name = 'postMessage'
   AND EXISTS { MATCH (c)-[za:SON {key: 'arguments'}]->(zd) WHERE za.idx IN [0, 1] AND ${within("k", "zd")} }
@@ -229,12 +245,12 @@ WHERE t.type = 'MemberExpression' AND ((tq.name = 'href' AND ${pga.named("to", "
   OR (tq.name = 'origin' AND to.type = 'NewExpression' AND EXISTS { MATCH (to)-[:SON {key: 'callee'}]->(tf), (to)-[zu:SON {key: 'arguments'}]->(zu0)
     WHERE tf.name = 'URL' AND zu.idx = 0 AND NOT EXISTS { MATCH (zt) WHERE zt.id IN $flow AND ${within("zt", "zu0")} }
       AND (zu0.type = 'StringLiteral' OR (zu0.type = 'MemberExpression' AND EXISTS { MATCH (zu0)-[:SON {key: 'object'}]->(zth) WHERE zth.type = 'ThisExpression' })) }))
-RETURN c.id AS id, 'sink' AS kind, CASE tq.name WHEN 'href' THEN 'postMessage only to this page origin' ELSE 'postMessage only to a fixed origin' END AS text, ${pga.loc("c")}`;
-const ownTarget: PGCypher = {
-    query: `${ownTargetVia("MATCH (t) WHERE t.id = o.id")}
+RETURN c.id AS id, 'sink' AS kind, CASE tq.name WHEN 'href' THEN 'postMessage only to this page origin' ELSE 'postMessage only to a fixed origin' END AS text${literalBarrier("sink", kinds)}, ${pga.loc("c")}`;
+const ownTarget = (kinds: Kind[]): PGCypher => ({
+    query: `${ownTargetVia("MATCH (t) WHERE t.id = o.id", kinds)}
 UNION
-${ownTargetVia("MATCH (o)-[:REFERS_TO]->(od)<-[:SON {key: 'id'}]-(odv)-[:SON {key: 'init'}]->(t)")}`,
-};
+${ownTargetVia("MATCH (o)-[:REFERS_TO]->(od)<-[:SON {key: 'id'}]-(odv)-[:SON {key: 'init'}]->(t)", kinds)}`,
+});
 
 /**
  * x.hostname / x.host / x.origin read off a $path node x that carries the page's own URL: the source is location.href,
@@ -261,9 +277,11 @@ RETURN h.id AS id, 'host' AS kind, 'this page ' + hp.name AS text, ${pga.loc("h"
 /** HTML and other non-URL sinks: a value that is only the page's own host. */
 export const hostConfinements: PGCypher[] = [ownHost];
 
+// Each list takes the kinds that are a barrier for the rule (lib/barriers.pgq): the same kinds are reported either
+// way, and only those get a `barrier` reason.
 /** URL sinks (navigation, links, requests, history): where in the URL the value lands, and sinks that confine it. */
-export const confinements: PGCypher[] = [urlPosition, historySink, pinnedPostMessage, ownTarget];
+export const confinements = (kinds: Kind[]): PGCypher[] => [urlPosition(kinds), historySink(kinds), pinnedPostMessage(kinds), ownTarget(kinds)];
 /** jQuery $() sinks: a selector string, not HTML. */
-export const selectorConfinements: PGCypher[] = [selectorPosition, hashSelector];
+export const selectorConfinements = (kinds: Kind[]): PGCypher[] => [selectorPosition(kinds), hashSelector(kinds)];
 /** postMessage sinks: a pinned target origin. */
-export const messageConfinements: PGCypher[] = [pinnedPostMessage, ownTarget];
+export const messageConfinements = (kinds: Kind[]): PGCypher[] => [pinnedPostMessage(kinds), ownTarget(kinds)];

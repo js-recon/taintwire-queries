@@ -1,1 +1,1 @@
-["sanitizer: allowlisted, else \"default\""]
+["sanitizer: allowlisted, else \"default\" [barrier]"]

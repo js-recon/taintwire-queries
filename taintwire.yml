@@ -8,5 +8,5 @@
 #   branch   the js-recon/taintwire branch to build when dev is true.
 #
 version: 0.2.0-alpha.8
-dev: false
+dev: true
 branch: dev

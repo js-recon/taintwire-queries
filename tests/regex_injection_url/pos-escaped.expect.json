@@ -1,1 +1,5 @@
-["sanitizer: regex-escaped: /[-/\\\\^$*+?.()|[\\]{}]/g", "string: after \"^\\s*(\"", "string: before \")?#\""]
+[
+    "sanitizer: regex-escaped: /[-/\\\\^$*+?.()|[\\]{}]/g [barrier]",
+    "string: after \"^\\s*(\"",
+    "string: before \")?#\""
+]

@@ -4,12 +4,13 @@ import { navigationSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
+import { NAVIGATION } from "../lib/barriers.pgq";
 
 /** URL-derived value reaches a navigation sink */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
-    confinements,
+    confinements: confinements(NAVIGATION),
     from: urlReadNoHref,
     mode: "deep",
     maxHops: 8,

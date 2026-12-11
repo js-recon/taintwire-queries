@@ -1,0 +1,4 @@
+[
+    "path: after \"/search?q=\" [barrier]",
+    "query: after \"/search?q=\" [barrier]"
+]

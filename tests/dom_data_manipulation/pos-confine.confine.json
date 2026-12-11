@@ -1,6 +1,6 @@
 [
-    "sink: pushState: same-origin URLs only",
-    "sink: replaceState: same-origin URLs only",
+    "fragment: after \"/video/…\", in location.hash",
     "path: after \"/video/…\", in location.hash",
-    "fragment: after \"/video/…\", in location.hash"
+    "sink: pushState: same-origin URLs only [barrier]",
+    "sink: replaceState: same-origin URLs only [barrier]"
 ]

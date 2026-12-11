@@ -21,6 +21,7 @@
 // callback that runs later.
 import type { PGCypher } from "@js-recon/taintwire";
 import { pga } from "./pga.pgq";
+import { REASON, fullRegexClass, htmlSink, regexSink } from "./barriers.pgq";
 
 // Deepest a tainted node may sit under a test.
 const TEST_DEPTH = 30;
@@ -35,8 +36,11 @@ const tainted = (t: string) => `EXISTS { MATCH (${t})-[:SON*0..${TEST_DEPTH}]->(
 // In the flow, or a member read of a value in it (d.type for d = JSON.parse(...)): $flow is the lenient reach,
 // which stops at the object.
 const inFlow = (o: string) => `(${o}.id IN $flow OR (${o}.type = 'MemberExpression' AND EXISTS { MATCH (${o})-[:SON {key: 'object'}]->(zf) WHERE zf.id IN $flow }))`;
-const row = (n: string, kind: string, text: string) =>
-    `RETURN ${n}.id AS id, ${kind} AS kind, ${text} AS text, ${pga.loc(n)}`;
+/** A row; `barrier` is a Cypher expression for its barrier reason (lib/barriers.pgq), and no column when undefined. */
+const row = (n: string, kind: string, text: string, barrier?: string) =>
+    `RETURN ${n}.id AS id, ${kind} AS kind, ${text} AS text${barrier === undefined ? "" : `, ${barrier} AS barrier`}, ${pga.loc(n)}`;
+/** The barrier `why` when `on` (a rule whose findings a sanitizer can make safe), else no column. */
+const when = (on: boolean, why: string) => (on ? why : undefined);
 // n is inside t, by offsets: as EXISTS walks under t in a RETURN or WITH, Ladybug ran them over every node first
 // (>90s a query on a 60 MB graph).
 const inside = (n: string, t: string) => `${n}.file = ${t}.file AND ${n}.startOffset >= ${t}.startOffset AND ${n}.endOffset <= ${t}.endOffset`;
@@ -262,17 +266,27 @@ OPTIONAL MATCH (f)${pga.property}(fp:Identifier)
 OPTIONAL MATCH (f)${pga.object}(fo)
 WITH DISTINCT c, f, fo, coalesce(fp.name, f.name) AS name`;
 /** Rows of a sanitizer `where` on the calls the value passes through, directly or in a wrapper's return. */
-const sanitizer = (where: string, text: string, extra = "") =>
-    [throughCall, throughWrapper, throughWrapper2].map((m) => `${m}\n${callName}${extra}\nWHERE ${where}\n${row("c", "'sanitizer'", text)}`).join("\nUNION\n");
-const NUMERIC = pga.list(["Number", "parseInt", "parseFloat", "toFixed", "toPrecision", "formatMoney", "formatNumber", "formatColumn"]);
+const sanitizer = (where: string, text: string, extra = "", barrier?: string) =>
+    [throughCall, throughWrapper, throughWrapper2].map((m) => `${m}\n${callName}${extra}\nWHERE ${where}\n${row("c", "'sanitizer'", text, barrier)}`).join("\nUNION\n");
+// The builtins give a number whichever argument is tainted; a formatter's format or symbol argument may be the tainted one.
+const NUMBER_BUILTINS = ["Number", "parseInt", "parseFloat", "toFixed", "toPrecision"];
+const NUMERIC = pga.list([...NUMBER_BUILTINS, "formatMoney", "formatNumber", "formatColumn"]);
 // escapeHtml, escape_html, htmlEscape, escapeMarkup, encodeHTML, sanitize, sanitizeHtml, filterXSS, ...
 const HTML = "(?i)(sanitize[a-z_]*|escape_?(html|markup|xml)|html_?(escape|encode)|encode_?html|filter_?xss)";
 
-/** The value becomes a number: Number(), parseInt/parseFloat, toFixed, Math.*, a money/number formatter. */
-const numeric: PGCypher = { query: sanitizer(`name IN ${NUMERIC} OR fo.name = 'Math'`, "'number: ' + name") };
+/** The value becomes a number: Number(), parseInt/parseFloat, toFixed, Math.*, a money/number formatter. A barrier for the builtins. */
+const numeric = (b: boolean): PGCypher => ({
+    query: sanitizer(`name IN ${NUMERIC} OR fo.name = 'Math'`, "'number: ' + name", "",
+        when(b, `CASE WHEN ${NUMBER_BUILTINS.map((n) => `name = '${n}'`).join(" OR ")} OR fo.name = 'Math' THEN '${REASON.number}' ELSE NULL END`)),
+});
 
-/** An HTML sanitizer or escaper: DOMPurify.sanitize, escapeHtml-like names. */
-const htmlEscape: PGCypher = { query: sanitizer(`name =~ '${HTML}' OR fo.name = 'DOMPurify'`, "'html: ' + name") };
+// A full sanitizer, not an escaper: DOMPurify.sanitize, sanitize, sanitizeHtml, filterXSS (not sanitizeUrl).
+const HTML_SANITIZER = "(?i)(sanitize(_?html)?|filter_?xss)";
+/** An HTML sanitizer or escaper: DOMPurify.sanitize, escapeHtml-like names. A barrier for a full sanitizer before an HTML sink. */
+const htmlEscape = (b: boolean): PGCypher => ({
+    query: sanitizer(`name =~ '${HTML}' OR fo.name = 'DOMPurify'`, "'html: ' + name", "",
+        when(b, `CASE WHEN (fo.name = 'DOMPurify' OR name =~ '${HTML_SANITIZER}') AND ${htmlSink} THEN '${REASON.html}' ELSE NULL END`)),
+});
 
 /** encodeURIComponent: the value can't add a /, ?, # or : of its own. */
 const urlEncode: PGCypher = {
@@ -280,44 +294,67 @@ const urlEncode: PGCypher = {
 };
 
 /** x.replace(/[...]/g, "\\$&"): every regex metacharacter is escaped, so the value only matches itself. */
-const regexEscape: PGCypher = {
+const regexEscape = (b: boolean): PGCypher => ({
     query: sanitizer(
         `name = 'replace' AND a0.idx = 0 AND a1.idx = 1 AND e.value = '\\\\$&' AND raw STARTS WITH '/['`,
         "'regex-escaped: ' + raw",
-        `\nMATCH (c)${pga.arguments("a0")}(r:RegExpLiteral), (c)${pga.arguments("a1")}(e:StringLiteral)\nWITH c, name, a0, a1, e, ${regex("r")} AS raw`
+        `\nMATCH (c)${pga.arguments("a0")}(r:RegExpLiteral), (c)${pga.arguments("a1")}(e:StringLiteral)\nWITH c, name, a0, a1, e, ${regex("r")} AS raw`,
+        when(b, `CASE WHEN ${fullRegexClass("raw")} AND ${regexSink} THEN '${REASON.regex}' ELSE NULL END`)
     ),
-};
+});
 
 /** x.match(/k=(a|b)/): one group of fixed alternatives and no wildcard outside it, so every element is fixed. */
-const fixedCapture: PGCypher = {
+const fixedCapture = (b: boolean): PGCypher => ({
     query: sanitizer(
         `name IN ['match', 'exec'] AND rest <> raw AND NOT (rest CONTAINS '(' OR rest CONTAINS '[' OR rest CONTAINS '.' OR rest CONTAINS '*' OR rest CONTAINS '+' OR rest CONTAINS '?' OR rest CONTAINS '\\\\')`,
         "'fixed alternatives: ' + raw",
-        `\nMATCH (c)${pga.arguments("a0")}(r:RegExpLiteral) WHERE a0.idx = 0\nWITH c, name, ${regex("r")} AS raw\nWITH c, name, raw, regexp_replace(raw, '[(]([-a-zA-Z0-9_]+[|])+[-a-zA-Z0-9_]+[)]', '') AS rest`
+        `\nMATCH (c)${pga.arguments("a0")}(r:RegExpLiteral) WHERE a0.idx = 0\nWITH c, name, ${regex("r")} AS raw\nWITH c, name, raw, regexp_replace(raw, '[(]([-a-zA-Z0-9_]+[|])+[-a-zA-Z0-9_]+[)]', '') AS rest`,
+        when(b, `'${REASON.fixed}'`)
     ),
-};
+});
 
 // check(x) || (x = "default"): the assignment a to x (al), the || node lg and its test tst.
 const reset = `(al:Identifier)<-[:SON {key: 'left'}]-(a:AssignmentExpression)-[:SON {key: 'right'}]->(v), (lg:LogicalExpression)-[:SON {key: 'right'}]->(a), (lg)-[:SON {key: 'left'}]->(tst)`;
 const isReset = `a.operator = '=' AND v.type IN ${pga.literals} AND lg.operator = '||'`;
-const resetRow = `MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
+const resetText = `'allowlisted, else ' + ${str("v")}`;
+// NULL AS barrier when UNIONed with the strict rows, which have the column
+const resetRow = (b: boolean) => `MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
 WITH DISTINCT lg, v
-${row("lg", "'sanitizer'", `'allowlisted, else ' + ${str("v")}`)}`;
+${row("lg", "'sanitizer'", resetText, when(b, "cast(NULL, 'STRING')"))}`;
+// The check is a strict test of x: `x in table`, x === / == a value, or a membership call with x as an argument
+// (hasOwnProperty, Object.hasOwn, set.has, list.includes). Not x.includes("a"), where x is the receiver.
+const MEMBERSHIP = pga.list(["hasOwnProperty", "hasOwn", "has", "includes"]);
+const strictResetRows = [
+    `MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
+  AND tst.type = 'BinaryExpression' AND tst.operator IN ['in', '===', '==']
+WITH DISTINCT lg, v
+${row("lg", "'sanitizer'", resetText, `'${REASON.allowlist}'`)}`,
+    `MATCH (tst)-[:SON {key: 'callee'}]->(tf), (tst)-[:SON {key: 'arguments'}]->(targ), (zc:Identifier)
+WHERE tst.type = 'CallExpression' AND ${inside("zc", "targ")} AND zc.name = al.name
+  AND (tf.name IN ${MEMBERSHIP} OR EXISTS { MATCH (tf)-[:SON {key: 'property'}]->(tfp) WHERE tfp.name IN ${MEMBERSHIP} })
+WITH DISTINCT lg, v
+${row("lg", "'sanitizer'", resetText, `'${REASON.allowlist}'`)}`,
+];
 /**
  * check(x) || (x = "default") on the way: unless the check (which reads x) passes, the value is replaced by a fixed
  * one (an own key of a fixed table, else a default). Either before a later x on $path (the same binding), or in a
- * function a $path call resolves to, on one of its parameters (the path widens over the call).
+ * function a $path call resolves to, on one of its parameters (the path widens over the call). A barrier only when
+ * the check is strict (see strictResetRows); the generic row has none.
  */
-const allowlistReset: PGCypher = {
-    query: `MATCH (x:Identifier)-[:REFERS_TO]->(d:Identifier)<-[:REFERS_TO]-${reset}
+const allowlistReset = (b: boolean): PGCypher => {
+    const bindings = [
+        `MATCH (x:Identifier)-[:REFERS_TO]->(d:Identifier)<-[:REFERS_TO]-${reset}
 WHERE x.id IN $path
-  AND ${isReset} AND a.file = x.file AND a.endOffset < x.startOffset
-${resetRow}
-UNION
-MATCH (x:CallExpression)-[:CALLS]->(fn)-[:SON {key: 'params'}]->(d:Identifier)<-[:REFERS_TO]-${reset}
-WHERE x.id IN $path AND ${isReset}
-${resetRow}`,
+  AND ${isReset} AND a.file = x.file AND a.endOffset < x.startOffset`,
+        `MATCH (x:CallExpression)-[:CALLS]->(fn)-[:SON {key: 'params'}]->(d:Identifier)<-[:REFERS_TO]-${reset}
+WHERE x.id IN $path AND ${isReset}`,
+    ];
+    const rows = b ? [resetRow(b), ...strictResetRows] : [resetRow(b)];
+    return { query: bindings.flatMap((m) => rows.map((r) => `${m}\n${r}`)).join("\nUNION\n") };
 };
 
-/** Guards first (checks read their tests from $found), then the checks, then the sanitizers on $path. */
-export const interceptors: PGCypher[] = [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, messageAuth, numeric, htmlEscape, urlEncode, regexEscape, fixedCapture, allowlistReset];
+const make = (b: boolean): PGCypher[] => [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, messageAuth, numeric(b), htmlEscape(b), urlEncode, regexEscape(b), fixedCapture(b), allowlistReset(b)];
+/** Guards first (checks read their tests from $found), then the checks, then the sanitizers on $path. Sanitizers that fully restrict the value are barriers (lib/barriers.pgq). */
+export const interceptors: PGCypher[] = make(true);
+/** The same rows with no barrier: for rules a sanitizer can't make safe (a weak random number is still weak, a password still leaks). */
+export const annotationInterceptors: PGCypher[] = make(false);

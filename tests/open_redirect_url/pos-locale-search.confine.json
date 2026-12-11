@@ -1,1 +1,3 @@
-["query: after \"/……\", in location.search"]
+[
+    "query: after \"/……\", in location.search [barrier]"
+]
