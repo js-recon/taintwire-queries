@@ -28,6 +28,7 @@ export const pga = {
     source: son("source"),
     argument: son("argument"),
     init: son("init"),
+    id: son("id"),
     test: son("test"),
     /** -[v:SON {key: 'arguments'}]->. Name the edge to test the argument's position: `a.idx = 1`. */
     arguments: (v = "") => `-[${v}:SON {key: 'arguments'}]->`,
@@ -56,6 +57,18 @@ export const pga = {
     functions: list(["FunctionExpression", "ArrowFunctionExpression", "FunctionDeclaration"]),
     list,
 
+    /**
+     * `v` is the value of a hook call named one of `names` (`useRouter()`, `(0, x.useRouter)()`, `Object(x.useRouter)()`),
+     * or a name bound to one (`const r = useRouter()`). Minifiers keep these names: they are module exports.
+     */
+    hookValue: (v: string, names: string[]) => {
+        const callNamed = (c: string) => `(EXISTS { MATCH (${c})-[:SON {key: 'callee'}]->(zk) WHERE zk.name IN ${list(names)} }
+ OR EXISTS { MATCH (${c})-[:SON {key: 'callee'}]->(zk)-[:SON {key: 'property'}]->(zp) WHERE zp.name IN ${list(names)} }
+ OR EXISTS { MATCH (${c})-[:SON {key: 'callee'}]->(zs)-[:SON {key: 'expressions'}]->(zk)-[:SON {key: 'property'}]->(zp) WHERE zs.type = 'SequenceExpression' AND zp.name IN ${list(names)} }
+ OR EXISTS { MATCH (${c})-[:SON {key: 'callee'}]->(zs)-[:SON {key: 'arguments'}]->(zk)-[:SON {key: 'property'}]->(zp) WHERE zs.type = 'CallExpression' AND zp.name IN ${list(names)} })`;
+        return `((${v}.type = 'CallExpression' AND ${callNamed(v)})
+ OR EXISTS { MATCH (${v})-[:REFERS_TO]->(zhd)<-[:SON {key: 'id'}]-(zhv)-[:SON {key: 'init'}]->(zhc) WHERE zhv.type = 'VariableDeclarator' AND zhc.type = 'CallExpression' AND ${callNamed("zhc")} })`;
+    },
     /** `v` has no declaration in the graph: a global such as `fetch`, not a local binding that shadows it. */
     isGlobal: (v: string) => `NOT EXISTS { MATCH (${v})-[:REFERS_TO]->() }`,
     /**

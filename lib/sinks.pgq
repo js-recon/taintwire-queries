@@ -120,7 +120,8 @@ WHERE p.name IN ['eval', 'setTimeout', 'setInterval'] AND a.idx = 0 AND NOT n.ty
 ${pga.ret("p.name")}` },
 ];
 
-/** Stored: document.cookie = v, and localStorage/sessionStorage.setItem(k, v) (also through window. or any x.localStorage). */
+/** Stored: document.cookie = v, localStorage/sessionStorage.setItem(k, v) (also through window. or any x.localStorage), and a
+ * cookie library's set(k, v): Cookies/$cookies/cookies.set(k, v), or any x.set(k, v, { domain/path/expires/maxAge/sameSite/secure }). */
 export const storageSinks: PGCypher[] = [
     { query: `MATCH (a:AssignmentExpression)${pga.left}(l:MemberExpression)${pga.property}(p:Identifier), (l)${pga.object}(o:Identifier), (a)${pga.right}(n)
 WHERE p.name = 'cookie' AND o.name = 'document' AND NOT n.type IN ${pga.literalsNoRegExp}
@@ -129,6 +130,13 @@ ${pga.ret("'cookie'")}` },
 WHERE p.name = 'setItem' AND a.idx = 1 AND NOT n.type IN ${pga.literalsNoRegExp}
   AND ${pga.named("o", ["localStorage", "sessionStorage"])}
 ${pga.ret("'setItem'")}` },
+    // Minifiers rename the library (js-cookie's Cookies becomes f.a), so its options object names it.
+    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n), (cm)${pga.object}(o)
+WHERE p.name = 'set' AND a.idx = 1 AND NOT n.type IN ${pga.literalsNoRegExp}
+  AND (${pga.named("o", ["Cookies", "$cookies", "cookies"])}
+    OR EXISTS { MATCH (c)-[:SON {key: 'arguments', idx: 2}]->(zo)-[:SON {key: 'properties'}]->(zpr)-[:SON {key: 'key'}]->(zk)
+      WHERE zo.type = 'ObjectExpression' AND coalesce(zk.name, zk.value) IN ['domain', 'path', 'expires', 'maxAge', 'max-age', 'sameSite', 'samesite', 'secure'] })
+${pga.ret("'cookie.set'")}` },
 ];
 
 /** A request URL: fetch/$fetch/axios(v), window/globalThis/self.fetch(v), axios.get/post/put/delete/patch/request(v), xhr.open(method, v), new WebSocket(v)/new EventSource(v). */
@@ -212,8 +220,19 @@ WHERE q.name IN ['src', 'text', 'textContent', 'innerText'] AND NOT n.type IN ${
 RETURN DISTINCT n.id AS id, 'script.' + q.name AS kind, ${pga.loc()}` },
 ];
 
-/** Navigates the page: location = v, x.location/x.href = v, location.assign/replace(v) (also window./document.location), window.open(v), setAttribute('href'/'src'/'action'/'formaction'/'srcdoc' or a computed name, v), and the src of an iframe/frame made with createElement (also kept in an object: o = {el: frame}; o.el.src = v). A value anchored to the page's origin ("/path?" + v, "#" + v) is left out. */
+/** A router object: Next's useRouter() (also bound to a name), Vue's $router, or a name `router`/`Router`. */
+const routerObject = (o: string) => `(${pga.hookValue(o, ["useRouter"])} OR ${pga.named(o, "$router", `${o}q`)} OR ${o}.name IN ['router', 'Router'])`;
+
+/** Navigates the page: location = v, x.location/x.href = v, location.assign/replace(v) (also window./document.location), window.open(v), router.push/replace(v or { path: v }), setAttribute('href'/'src'/'action'/'formaction'/'srcdoc' or a computed name, v), and the src of an iframe/frame made with createElement (also kept in an object: o = {el: frame}; o.el.src = v). A value anchored to the page's origin ("/path?" + v, "#" + v) is left out. */
 export const navigationSinks: PGCypher[] = [
+    // router.push/replace(v) and router.push/replace({ path: v }): a full URL leaves the app (Next calls location.assign or
+    // sets location.href; Vue Router falls back to location.replace).
+    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n), (cm)${pga.object}(o)
+WHERE p.name IN ['push', 'replace'] AND a.idx = 0 AND ${routerObject("o")} AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT n.type = 'ObjectExpression' AND NOT ${sameOrigin("n")}
+${pga.ret("'router.' + p.name")}` },
+    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(:ObjectExpression)${pga.properties}(pr:ObjectProperty)${pga.key}(k:Identifier), (pr)${pga.value}(n), (cm)${pga.object}(o)
+WHERE p.name IN ['push', 'replace'] AND a.idx = 0 AND k.name = 'path' AND ${routerObject("o")} AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
+${pga.ret("'router.' + p.name")}` },
     { query: `MATCH (a:AssignmentExpression)${pga.left}(l:Identifier), (a)${pga.right}(n)
 WHERE l.name = 'location' AND ${pga.isGlobal("l")} AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
 ${pga.ret("'location='")}` },
