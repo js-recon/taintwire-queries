@@ -92,4 +92,5 @@ export const REASON = {
     regex: "every regex metacharacter is escaped before the regex sink",
     fixed: "only fixed alternatives are captured",
     allowlist: "the value is replaced unless it is a key of a fixed table or equals a fixed value",
+    selfMatch: "the value is only the subject of the regex, assigned to the pattern variable after the pattern is built",
 } as const;
