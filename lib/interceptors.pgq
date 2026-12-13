@@ -353,7 +353,33 @@ WHERE x.id IN $path AND ${isReset}`,
     return { query: bindings.flatMap((m) => rows.map((r) => `${m}\n${r}`)).join("\nUNION\n") };
 };
 
-const make = (b: boolean): PGCypher[] => [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, messageAuth, numeric(b), htmlEscape(b), urlEncode, regexEscape(b), fixedCapture(b), allowlistReset(b)];
+// The URL parts of an anchor: reading them back is all a URL resolver does with the element.
+const URL_PARTS = pga.list(["href", "hostname", "host", "protocol", "port", "pathname", "search", "hash", "origin", "username", "password"]);
+/**
+ * el.href = v where el = doc.createElement('a' or 'base') and doc = document.implementation.createHTMLDocument(...):
+ * a URL resolver (a <base> sets what a relative <a> href resolves against). Nothing in another document follows that
+ * href. A barrier when the element only goes into doc.head/doc.body.appendChild and is otherwise only read for its
+ * URL parts (lib/sinks.pgq handles the same for an element of the page's own document, by dropping the sink).
+ */
+const detachedDocument = (b: boolean): PGCypher => ({
+    query: `MATCH (k) WHERE k.id = $sink
+MATCH (a)-[:SON {key: 'right'}]->(k), (a)-[:SON {key: 'left'}]->(l)-[:SON {key: 'property'}]->(lp), (l)-[:SON {key: 'object'}]->(o)-[:REFERS_TO]->(d)<-[:SON {key: 'id'}]-(dv)-[:SON {key: 'init'}]->(c)-[:SON {key: 'callee'}]->(cm)-[:SON {key: 'property'}]->(cp),
+  (c)-[:SON {key: 'arguments', idx: 0}]->(t), (cm)-[:SON {key: 'object'}]->(x)-[:REFERS_TO]->(xd)<-[:SON {key: 'id'}]-(xv)-[:SON {key: 'init'}]->(h)-[:SON {key: 'callee'}]->(hm)-[:SON {key: 'property'}]->(hp),
+  (hm)-[:SON {key: 'object'}]->(hi)-[:SON {key: 'property'}]->(hip)
+WHERE a.type = 'AssignmentExpression' AND lp.name = 'href' AND dv.type = 'VariableDeclarator' AND cp.name = 'createElement'
+  AND t.type = 'StringLiteral' AND lower(t.value) IN ['a', 'base'] AND xv.type = 'VariableDeclarator' AND hp.name = 'createHTMLDocument' AND hip.name = 'implementation'
+  AND NOT EXISTS { MATCH (zw)-[:WRITES]->(d) WHERE zw.id <> dv.id }
+  AND NOT EXISTS { MATCH (zw)-[:WRITES]->(xd) WHERE zw.id <> xv.id }
+  AND NOT EXISTS { MATCH (zr)-[:REFERS_TO]->(d)
+    WHERE NOT EXISTS { MATCH (zr)<-[:SON {key: 'object'}]-(zm)-[:SON {key: 'property'}]->(zp)
+        WHERE zm.type = 'MemberExpression' AND zm.props CONTAINS '"computed":false' AND zp.name IN ${URL_PARTS} }
+      AND NOT EXISTS { MATCH (zr)<-[:SON {key: 'arguments'}]-(zc)-[:SON {key: 'callee'}]->(zcm)-[:SON {key: 'property'}]->(zcp),
+          (zcm)-[:SON {key: 'object'}]->(zpm)-[:SON {key: 'property'}]->(zpp), (zpm)-[:SON {key: 'object'}]->(zx)-[:REFERS_TO]->(xd)
+        WHERE zcp.name = 'appendChild' AND zpp.name IN ['head', 'body'] } }
+${row("a", "'detached'", "'href of an element in a createHTMLDocument document'", when(b, `'${REASON.detached}'`))}`,
+});
+
+const make = (b: boolean): PGCypher[] => [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, messageAuth, numeric(b), htmlEscape(b), urlEncode, regexEscape(b), fixedCapture(b), allowlistReset(b), detachedDocument(b)];
 /** Guards first (checks read their tests from $found), then the checks, then the sanitizers on $path. Sanitizers that fully restrict the value are barriers (lib/barriers.pgq). */
 export const interceptors: PGCypher[] = make(true);
 /** The same rows with no barrier: for rules a sanitizer can't make safe (a weak random number is still weak, a password still leaks). */
