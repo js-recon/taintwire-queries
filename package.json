@@ -8,9 +8,12 @@
     },
     "license": "MIT",
     "devDependencies": {
-        "@js-recon/taintwire": "0.2.0-alpha.8"
+        "@js-recon/taintwire": "0.2.0-alpha.9"
     },
     "engines": {
         "node": ">=22.18"
+    },
+    "overrides": {
+        "tar": "8.1.8"
     }
 }

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.2 - 2026-12-13
+
+### Added
+
+- Barriers: interceptor and confinement rows return a `barrier` reason when they fully restrict the value at that sink. The policy lives in `lib/barriers.pgq`. On a resource URL (`src`, `data`, a computed attribute name) only the fragment is a barrier. Sanitizers are barriers only for number builtins, a full HTML sanitizer before an HTML sink, a complete regex escape before a regex sink, fixed alternatives and a strict allowlist. Guards, checks, `message-auth` and URL encoding stay annotations. js-recon hides findings with a barrier row from the console.
+- Interceptors report every guard around the sink: `gate` for a guard with no tainted value (a feature flag, a user-agent test) and `message-auth` for `e.origin`/`e.source` reads, a compared per-instance key, or the event passed to a predicate.
+- Allowlist-reset sanitizer (`check(x) || (x = "default")`), and sanitizers reached through arrow wrappers and two-level wrapper calls.
+- `host` confinement (`hostConfinements`): the page's own `location.hostname`/`host`/`origin`, used by `dom_xss_url`. `storage_url` gets confinements.
+
+### Changed
+
+- Confinement lists (`confinements`, `selectorConfinements`, `messageConfinements`) are functions that take the rule's barrier kinds, such as `confinements(NAVIGATION)`. Packs that spread them as arrays must call them.
+- Uses taintwire 0.2.0-alpha.9, which adds the `barrier` column (`taintwire.yml` `dev: false`). The development tree overrides `tar` to 8.1.8 (`GHSA-25mm-r35j-6hgm`).
+
+### Fixed
+
+- The IE-only exclusion took over 20 minutes per finding on a 60 MB graph; it now joins the test by offsets (about 0.3 s). Guard and message-auth queries use node labels and offset joins to avoid whole-graph scans.
+- `dom_clobbering_sanitizer` no longer reports a sanitizer that removes a tag list including `form` before its attribute loop.
+- `prototype_pollution_url` requires the lodash-set cursor walk on one binding; `json_injection_url` no longer reports the raw page URL put into a JSON template.
+- The `host` confinement rejects a call holding a path node (a split or decode of the page URL).
+- Refined timer, sanitizer and navigation sinks.
+
 ## 0.2.1 - 2026-11-29
 
 ### Added
