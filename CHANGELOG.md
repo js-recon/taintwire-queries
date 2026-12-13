@@ -50,9 +50,9 @@
 
 - Interceptors (`lib/interceptors.pgq`): each finding of a taint rule lists the conditions a payload must pass before the sink (guards and the checks inside them).
 - Confinements: each finding lists the fixed structure around the tainted value, such as a same-origin path, a query string, a selector prefix, or a sink API that confines its argument.
-- New rule `dom_clobbering_sanitizer`: an HTML sanitizer filters attributes through `node.attributes`, which a named form control can clobber (TWQ-5).
-- New rule `innerhtml_detached_decode`: tags are stripped or entities decoded through a detached element's `innerHTML` (TWQ-6).
-- New rule `jquery_selector_url`, plus jQuery insertion sinks, jQuery message listeners and `obj[k].apply` dispatch (TWQ-6).
+- New rule `dom_clobbering_sanitizer`: an HTML sanitizer filters attributes through `node.attributes`, which a named form control can clobber.
+- New rule `innerhtml_detached_decode`: tags are stripped or entities decoded through a detached element's `innerHTML`.
+- New rule `jquery_selector_url`, plus jQuery insertion sinks, jQuery message listeners and `obj[k].apply` dispatch.
 - `storage_url` also reports the whole page URL written raw to `document.cookie`.
 - `new URL(location)`, `new URLSearchParams(location)` and regex parts of the whole page URL are URL sources.
 
@@ -62,7 +62,7 @@
     - The text must be read back. A `d.textContent = ...` write, such as the one in the other branch of Next.js `head-manager`'s `reactElementToDOM`, doesn't count.
     - The element must stay detached. An element passed to `appendChild`, `insertBefore`, `append`, `prepend`, `replaceWith`, `before`, `after`, `replaceChildren` or jQuery's `appendTo`/`prependTo`/`insertAfter` is not reported. `next/script` is one example.
 
-  In the jsr-taintwire-v2 run this rule had 561 findings, all false positives (TWQ-9).
+  In an in-the-wild run this rule had 561 findings, all false positives.
 - `dom_clobbering_sanitizer` only reports nodes of a tree parsed from markup. That means the flow must start at one of these:
     - an element whose `innerHTML` gets a non-literal;
     - `parseFromString`;
@@ -74,7 +74,7 @@
     - `x.attributes.<name>` other than `length`/`item`/`getNamedItem`, which is not a `NamedNodeMap` (`r.attributes.tokens`);
     - a sanitizer that removes a disallowed node itself (`x.remove()`, `x.parentNode.removeChild(x)`) when nothing in the file allows `form` (Bootstrap 3/4/5 `sanitizeHtml`).
 
-  In the jsr-taintwire-v2 run this rule had 170 findings, all false positives (TWQ-9).
+  In an in-the-wild run this rule had 170 findings, all false positives.
 - WebSocket, EventSource and BroadcastChannel `onmessage` handlers are not postMessage sources.
 - `prototype_pollution_url` matches the cursor-walk sink `cur = cur[key] = v` (jQuery deparam).
 
