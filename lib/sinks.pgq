@@ -37,6 +37,19 @@ const classInstance = (o: string) => `(${o}.type = 'ThisExpression' AND EXISTS {
    AND NOT EXISTS { MATCH (zcf) WHERE zcf.type IN ['FunctionExpression', 'FunctionDeclaration', 'ObjectMethod', 'ClassMethod', 'ClassPrivateMethod']
      AND zcf.file = ${o}.file AND zcf.startOffset > zcm.startOffset AND zcf.startOffset < ${o}.startOffset AND zcf.endOffset > ${o}.endOffset } })`;
 
+/** A jQuery setter call, which returns the jQuery object: x.attr/prop/css(name, value), x.addClass/removeClass/toggleClass(c). */
+const jquerySetter = (v: string) => `(${v}.type = 'CallExpression' AND EXISTS {
+ MATCH (${v})-[:SON {key: 'callee'}]->(zsm)-[:SON {key: 'property'}]->(zsp), (${v})-[zsa:SON {key: 'arguments'}]->(zsv)
+ WHERE zsm.type = 'MemberExpression' AND ((zsp.name IN ['attr', 'prop', 'css'] AND zsa.idx = 1) OR zsp.name IN ['addClass', 'removeClass', 'toggleClass']) })`;
+/**
+ * A jQuery element, not a string: a setter call, or a variable every write of which is one. .html(element) appends the
+ * node; nothing is parsed as markup.
+ * shortcut: only the outermost call is checked; upgrade if a getter is chained after a setter.
+ */
+const jqueryElement = (n: string) => `(${jquerySetter(n)} OR (${n}.type = 'Identifier' AND EXISTS { MATCH (${n})-[:REFERS_TO]->(zjd)<-[:WRITES]-() }
+ AND NOT EXISTS { MATCH (${n})-[:REFERS_TO]->(zjd)<-[:WRITES]-(zjw)
+   WHERE NOT EXISTS { MATCH (zjw)-[zjk:SON]->(zjv) WHERE zjk.key IN ['right', 'init'] AND ${jquerySetter("zjv")} } }))`;
+
 /** Timer callbacks that are syntactically functions, including the result of Function.prototype.bind. */
 const timerFunction = (f: string, n: string) => `(${f} IN ['setTimeout', 'setInterval'] AND (
  EXISTS {
@@ -59,7 +72,7 @@ const timerFunction = (f: string, n: string) => `(${f} IN ['setTimeout', 'setInt
 const forbiddenHeader = (k: string) => `(lower(coalesce(${k}.name, ${k}.value)) IN ['accept-charset', 'accept-encoding', 'access-control-request-headers', 'access-control-request-method', 'connection', 'content-length', 'cookie', 'cookie2', 'date', 'dnt', 'expect', 'host', 'keep-alive', 'origin', 'referer', 'set-cookie', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'via']
  OR lower(coalesce(${k}.name, ${k}.value)) STARTS WITH 'sec-' OR lower(coalesce(${k}.name, ${k}.value)) STARTS WITH 'proxy-')`;
 
-/** Written as HTML: el.innerHTML/outerHTML/srcdoc/cssText = v, document.write/writeln(v), { __html: v } (React) or { innerHTML: v } props, and setter calls f(..., 'innerHTML', v). */
+/** Written as HTML: el.innerHTML/outerHTML/srcdoc/cssText = v, document.write/writeln(v), .html(v) unless v is a jQuery element, { __html: v } (React) or { innerHTML: v } props, and setter calls f(..., 'innerHTML', v). */
 export const htmlSinks: PGCypher[] = [
     { query: `MATCH (a:AssignmentExpression)${pga.left}(:MemberExpression)${pga.property}(p:Identifier), (a)${pga.right}(n)
 WHERE p.name IN ['innerHTML', 'outerHTML', 'srcdoc', 'cssText'] AND NOT n.type IN ${pga.literalsNoRegExp}
@@ -68,6 +81,7 @@ ${pga.ret("p.name")}` },
 WHERE ((p.name IN ['write', 'writeln'] AND o.name = 'document' AND a.idx = 0)
    OR (p.name = 'insertAdjacentHTML' AND a.idx = 1)
    OR (p.name IN ['html', 'createContextualFragment', 'setHTMLUnsafe'] AND a.idx = 0)) AND NOT n.type IN ${pga.literalsNoRegExp}
+  AND NOT (p.name = 'html' AND ${jqueryElement("n")})
 ${pga.ret("p.name")}` },
     { query: `MATCH (o:ObjectProperty)${pga.key}(k:Identifier), (o)${pga.value}(n)
 WHERE k.name IN ['__html', 'innerHTML', 'outerHTML'] AND NOT n.type IN ${pga.literalsNoRegExp}
