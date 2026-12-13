@@ -56,11 +56,31 @@ WHERE o.name = 'window' AND p.name = 'name'
 ${pga.ret("p.name")}` },
 };
 
+// jQuery .text() reads a DOM selection. For a mutable binding, every use
+// must be a member receiver to rule out replacing the selection.
+const jqueryFactory = (callee: string) => `${callee}.name IN ['$', 'jQuery'] AND ${pga.isGlobal(callee)}`;
+const jqueryBinding = (receiver: string) => `(${receiver})${pga.refersTo}(binding:Identifier)<-[:SON {key: 'id'}]-(decl:VariableDeclarator)<-[:SON {key: 'declarations'}]-(statement:VariableDeclaration),
+    (decl)${pga.init}${pga.call("init", "jqName")}`;
+const stableJqueryBinding = `${jqueryFactory("jqName")} AND (statement.props CONTAINS '"kind":"const"' OR NOT EXISTS {
+    MATCH (other:Identifier)${pga.refersTo}(binding)
+    WHERE NOT EXISTS { MATCH (:MemberExpression)${pga.object}(other) }
+  })`;
+
 /** A response body: res.json()/res.text() and xhr.responseText/responseXML reads. */
 export const responseBody: PGSelector = {
     cypher: [
-        { query: `MATCH ${pga.methodCall()}
+        { query: `MATCH ${pga.methodCall()}, (cm)${pga.object}(receiver)
 WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (c)${pga.arguments()}() }
+  AND (p.name <> 'text' OR (
+    NOT EXISTS { MATCH (receiver)${pga.callee}(jqName:Identifier)
+      WHERE receiver.type = 'CallExpression' AND ${jqueryFactory("jqName")} }
+    AND NOT EXISTS { MATCH ${jqueryBinding("receiver")} WHERE ${stableJqueryBinding} }
+    AND NOT EXISTS {
+      MATCH (receiver)${pga.callee}(finder:MemberExpression)${pga.property}(method:Identifier),
+        (finder)${pga.object}(selection:Identifier), ${jqueryBinding("selection")}
+      WHERE receiver.type = 'CallExpression' AND method.name = 'find' AND ${stableJqueryBinding}
+    }
+  ))
 ${pga.ret("p.name", "c")}` },
         { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier)
 WHERE p.name IN ['responseText', 'responseXML'] AND NOT EXISTS { MATCH (asg)-[s:SON]->(n) WHERE s.key = 'left' AND asg.type = 'AssignmentExpression' }
