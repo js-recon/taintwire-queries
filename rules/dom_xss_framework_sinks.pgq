@@ -4,12 +4,13 @@ import { frameworkHtmlSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { selectorConfinements } from "../lib/confinements.pgq";
+import { SELECTOR } from "../lib/barriers.pgq";
 
 /** URL-derived value reaches an HTML-parsing or trust sink */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
-    confinements: selectorConfinements,
+    confinements: selectorConfinements(SELECTOR),
     from: [urlRead, windowName],
     mode: "deep",
     maxHops: 8,

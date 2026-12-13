@@ -1,1 +1,5 @@
-["check: is truthy", "if: must be true", "sanitizer: fixed alternatives: /debugMode=(true|false)/"]
+[
+    "check: is truthy",
+    "if: must be true",
+    "sanitizer: fixed alternatives: /debugMode=(true|false)/ [barrier]"
+]

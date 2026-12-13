@@ -1,4 +1,4 @@
 [
-    "sink: postMessage only to a fixed origin",
-    "sink: postMessage only to \"https://widget.example\""
+    "sink: postMessage only to \"https://widget.example\" [barrier]",
+    "sink: postMessage only to a fixed origin [barrier]"
 ]

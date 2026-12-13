@@ -4,12 +4,13 @@ import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
+import { SINK } from "../lib/barriers.pgq";
 
 /** URL-derived value written to DOM data */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
-    confinements,
+    confinements: confinements(SINK),
     from: urlReadNoHref,
     mode: "deep",
     maxHops: 8,

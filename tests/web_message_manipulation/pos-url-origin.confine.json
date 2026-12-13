@@ -1,1 +1,3 @@
-["sink: postMessage only to a fixed origin"]
+[
+    "sink: postMessage only to a fixed origin [barrier]"
+]

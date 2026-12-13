@@ -4,12 +4,13 @@ import { scriptSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
+import { RESOURCE } from "../lib/barriers.pgq";
 
 /** URL-derived value reaches a script loading or execution sink */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
-    confinements,
+    confinements: confinements(RESOURCE),
     from: [urlRead, windowName],
     mode: "deep",
     maxHops: 8,

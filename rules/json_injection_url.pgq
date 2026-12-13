@@ -3,11 +3,24 @@ import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import type { PGCypher } from "@js-recon/taintwire";
+
+/**
+ * The raw page URL (location.href, document.URL/documentURI/baseURI) put into a JSON template with
+ * .replace(placeholder, url): a URL holds no raw '"' (the URL parser percent-encodes it in the path, query and
+ * fragment), so it can't close the JSON string it lands in and add keys.
+ */
+const rawUrlIntoTemplate: PGCypher = {
+    query: `MATCH (s)-[:SON {key: 'property'}]->(sp) WHERE s.id = $source AND sp.name IN ['href', 'URL', 'documentURI', 'baseURI']
+MATCH (c:CallExpression)-[a:SON {key: 'arguments'}]->(s), (c)-[:SON {key: 'callee'}]->(m:MemberExpression)-[:SON {key: 'property'}]->(mp:Identifier)
+WHERE a.idx = 1 AND mp.name IN ['replace', 'replaceAll'] AND c.id IN $path
+RETURN c.id AS id, 'position' AS kind, 'the raw page URL put into a JSON template' AS text, ${pga.loc("c")}`,
+};
 
 /** URL-derived value parsed as JSON */
 export const sink: PGSelector = {
     interceptors,
-    exclusions,
+    exclusions: [...exclusions, rawUrlIntoTemplate],
     from: [urlRead, windowName],
     mode: "deep",
     maxHops: 8,

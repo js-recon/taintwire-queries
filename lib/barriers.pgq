@@ -1,0 +1,95 @@
+// Barriers (β): which interceptor and confinement rows fully restrict what the tainted value can do at its sink, so
+// the finding can't be a true positive. Such a row RETURNs a `barrier` column, the reason. Every other row (a guard,
+// a check, a position that a payload can still work around) is an annotation only, and RETURNs no barrier.
+// js-recon hides a finding with a barrier row from the console by default (--show-explained-fp shows it) and writes
+// `suppressed` / `suppressReason` for it.
+//
+// What is NOT a barrier, and why:
+//   guards, checks, gate, message-auth   a condition a payload may satisfy (contains "http:", reads e.origin)
+//   url-encoded                          where it lands decides: "//" + encodeURIComponent(t) is another host. The
+//                                        confinement kinds read the encoded part (⊕) by position instead
+//   html escaper (escapeHtml, ...)       an escaped value in a URL attribute can still be javascript:
+//   number formatter (formatMoney, ...)  the tainted part may be its format or symbol argument
+//   allowlisted, with any other check    x.includes("a") || (x = "d") keeps "<a ...>"
+//   path / origin on a request           "../" after a fixed path reaches another endpoint
+//   path / origin / query on a resource  a fixed host still serves the script, container or callback the value picks
+//   host                                 the page's own host, but the value may still be HTML or a URL part
+// A row that has a barrier wins over the same row without one (taintwire keeps the barrier when it deduplicates),
+// so a query may return a cheap generic row and a stricter barrier row for the same node.
+import { pga } from "./pga.pgq";
+
+/** Why each confinement kind is a barrier, where it is one. No "'" in these: they go into Cypher strings. */
+export const WHY = {
+    path: "the value lands after a fixed same-origin path",
+    query: "the value lands in the query of a fixed URL",
+    fragment: "the value lands in the fragment",
+    origin: "the value lands after a fixed origin",
+    selector: "a jQuery selector that does not start with <, not parsed as HTML on jQuery >= 1.9",
+    sink: "the sink API confines the value (same-origin pushState/replaceState, or a pinned postMessage target)",
+} as const;
+export type Kind = keyof typeof WHY;
+
+/** Navigation and link sinks: none of these can leave the page's site or become javascript:. */
+export const NAVIGATION: Kind[] = ["path", "query", "fragment", "origin"];
+/** A resource URL (src, data): only the fragment, which is never sent to the server. */
+export const RESOURCE: Kind[] = ["fragment"];
+/** Request URLs (client-side path traversal): after a fixed path the value can still hold "../". */
+export const REQUEST: Kind[] = ["query", "fragment"];
+export const SELECTOR: Kind[] = ["selector"];
+export const SINK: Kind[] = ["sink"];
+export const NONE: Kind[] = [];
+
+/** The reason when the Cypher expression `kind` is one of `kinds`, else NULL. Equality, not IN: see oneOf. */
+export const kindBarrier = (kind: string, kinds: Kind[]) =>
+    kinds.length ? `CASE ${kinds.map((k) => `WHEN ${kind} = '${k}' THEN '${WHY[k]}'`).join(" ")} ELSE NULL END` : "NULL";
+
+// The sink node, by its id; every check below is anchored on it, so Ladybug doesn't scan the graph.
+const sinkIs = (pattern: string, where: string) => `EXISTS { MATCH ${pattern} WHERE zk.id = $sink AND ${where} }`;
+const call = (c: string, f: string) => `(${c})-[:SON {key: 'callee'}]->(${f})`;
+const calleeName = (f: string, p: string, names: string[]) =>
+    `(${f}.name IN ${pga.list(names)} OR EXISTS { MATCH (${f})-[:SON {key: 'property'}]->(${p}) WHERE ${p}.name IN ${pga.list(names)} })`;
+
+/**
+ * The sink is a resource URL: el.src/data/codebase = v, or setAttribute/setAttributeNS/attr/prop of src, data,
+ * codebase or xlink:href, or of a computed name.
+ * shortcut: in bundled code the element is rarely known, so an img or iframe src counts too (shown, not hidden);
+ * upgrade when the element type can be read off createElement.
+ */
+export const resourceSink = `(${sinkIs(
+    `(zra)-[:SON {key: 'right'}]->(zk), (zra)-[:SON {key: 'left'}]->(zrl)-[:SON {key: 'property'}]->(zrp)`,
+    `zra.type = 'AssignmentExpression' AND zrl.type = 'MemberExpression' AND zrp.name IN ['src', 'data', 'codebase']`
+)} OR ${sinkIs(
+    `(zrc)-[zri:SON {key: 'arguments'}]->(zk), (zrc)-[zrj:SON {key: 'arguments'}]->(zrn), ${call("zrc", "zrm")}-[:SON {key: 'property'}]->(zrq)`,
+    `zrc.type = 'CallExpression' AND zrq.name IN ['setAttribute', 'setAttributeNS', 'attr', 'prop'] AND zri.idx = zrj.idx + 1
+  AND (NOT zrn.type IN ['StringLiteral', 'TemplateLiteral'] OR zrn.value IN ['src', 'data', 'codebase', 'xlink:href'])`
+)})`;
+
+/** The sink writes HTML: innerHTML/outerHTML/srcdoc = v, document.write(v), insertAdjacentHTML(p, v), .html(v), { __html: v }. */
+export const htmlSink = `(${sinkIs(
+    `(zha)-[:SON {key: 'right'}]->(zk), (zha)-[:SON {key: 'left'}]->(zhl)-[:SON {key: 'property'}]->(zhp)`,
+    `zha.type = 'AssignmentExpression' AND zhl.type = 'MemberExpression' AND zhp.name IN ['innerHTML', 'outerHTML', 'srcdoc']`
+)} OR ${sinkIs(
+    `(zhc)-[zhi:SON {key: 'arguments'}]->(zk), ${call("zhc", "zhm")}-[:SON {key: 'property'}]->(zhq)`,
+    `zhc.type = 'CallExpression' AND ((zhi.idx = 0 AND zhq.name IN ['write', 'writeln', 'html', 'createContextualFragment', 'setHTMLUnsafe'])
+  OR (zhi.idx = 1 AND zhq.name = 'insertAdjacentHTML'))`
+)} OR ${sinkIs(`(zho)-[:SON {key: 'value'}]->(zk), (zho)-[:SON {key: 'key'}]->(zhk)`, `zhk.name IN ['__html', 'innerHTML', 'outerHTML']`)})`;
+
+/** The sink is the pattern of a regex: RegExp(v), new RegExp(v), s.match/matchAll/search(v). */
+export const regexSink = sinkIs(
+    `(zxc)-[zxi:SON {key: 'arguments'}]->(zk), ${call("zxc", "zxf")}`,
+    `zxi.idx = 0 AND zxc.type IN ['CallExpression', 'NewExpression'] AND ${calleeName("zxf", "zxp", ["RegExp", "match", "matchAll", "search"])}`
+);
+
+// RE2 hex escapes: the characters a regex escaper's class must hold for the value to match only itself.
+const REGEX_META = ["2e", "2a", "2b", "3f", "5e", "24", "7b", "7d", "28", "29", "7c", "5b", "5d", "5c"];
+/** A raw /[...]/g class (the Cypher expression `raw`) that holds every regex metacharacter, and isn't negated. */
+export const fullRegexClass = (raw: string) =>
+    `(NOT ${raw} STARTS WITH '/[^' AND ${REGEX_META.map((h) => `regexp_matches(regexp_extract(${raw}, '^/\\x5b(.*)\\x5d/[a-z]*$', 1), '\\x5c\\x${h}|[^\\x5c]\\x${h}|^\\x${h}')`).join(" AND ")})`;
+
+export const REASON = {
+    number: "the value becomes a number",
+    html: "an HTML sanitizer (DOMPurify-like) before an HTML sink",
+    regex: "every regex metacharacter is escaped before the regex sink",
+    fixed: "only fixed alternatives are captured",
+    allowlist: "the value is replaced unless it is a key of a fixed table or equals a fixed value",
+} as const;

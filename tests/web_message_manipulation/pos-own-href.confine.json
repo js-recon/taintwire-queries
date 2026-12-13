@@ -1,1 +1,3 @@
-["sink: postMessage only to this page origin"]
+[
+    "sink: postMessage only to this page origin [barrier]"
+]

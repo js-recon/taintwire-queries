@@ -4,12 +4,13 @@ import { requestUrlSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
+import { REQUEST } from "../lib/barriers.pgq";
 
 /** URL-derived value reaches a request URL */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
-    confinements,
+    confinements: confinements(REQUEST),
     from: [urlReadNoHref, windowName],
     mode: "deep",
     maxHops: 8,

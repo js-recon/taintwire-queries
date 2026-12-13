@@ -28,7 +28,8 @@ for (const rule of rules) {
         for (const name of tests.filter((f) => f === `${kind}.js` || f.startsWith(`${kind}-`))) {
             const graph = await taintwire.import(readFileSync(join(dir, name), "utf-8"), { filename: name, parser: "babel" });
             try {
-                // <case>.expect.json: the "kind: text" interceptor lines the findings must carry, exactly.
+                // <case>.expect.json: the "kind: text" interceptor lines the findings must carry, exactly; a line ends in
+                // " [barrier]" when the row is a barrier (lib/barriers.pgq).
                 // Interceptors run only for cases that have one, as they cost a query round per finding.
                 const expectFile = join(dir, name.replace(/\.js$/, ".expect.json"));
                 const expect = existsSync(expectFile) ? JSON.parse(readFileSync(expectFile, "utf-8")).sort() : null;
@@ -38,7 +39,7 @@ for (const rule of rules) {
                 const sel = (s) => ("cypher" in s ? { ...s, ...(!expect && { interceptors: undefined }), ...(!confine && { confinements: undefined }) } : s);
                 const res = await taintwire.runPgq(graph, [{ ...rule, return: rule.return.map(sel) }]);
                 const fired = res.findings.length > 0;
-                const lines = (key) => [...new Set(res.findings.flatMap((f) => (f[key] ?? []).map((i) => `${i.kind}: ${i.text}`)))].sort();
+                const lines = (key) => [...new Set(res.findings.flatMap((f) => (f[key] ?? []).map((i) => `${i.kind}: ${i.text}${i.barrier ? " [barrier]" : ""}`)))].sort();
                 const got = lines("interceptors");
                 const gotConfine = lines("confinements");
                 const intercepts = !expect || JSON.stringify(got) === JSON.stringify(expect);
