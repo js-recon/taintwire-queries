@@ -279,11 +279,18 @@ WHERE mp.name = pk.name AND q.name = 'src' AND NOT n.type IN ${pga.literalsNoReg
 RETURN DISTINCT n.id AS id, t.value + '.src' AS kind, ${pga.loc()}` },
 ];
 
-/** A URL attribute of an element: el.src/action/formAction/data/poster/srcset/background/ping/codebase/cite = v, setAttribute/setAttributeNS of those names (and xlink:href), and jQuery .attr/.prop('href'/'src'/..., v). */
+/** A URL attribute of an element: el.src/action/formAction/poster/srcset/background/ping/codebase/cite = v, the .data of an <object> from createElement, setAttribute/setAttributeNS of those names (and data, xlink:href), and jQuery .attr/.prop('href'/'src'/..., v). */
 export const linkSinks: PGCypher[] = [
     { query: `MATCH (asg:AssignmentExpression)${pga.left}(l:MemberExpression)${pga.property}(p:Identifier), (asg)${pga.right}(n)
-WHERE p.name IN ['src', 'action', 'formAction', 'data', 'poster', 'srcset', 'background', 'ping', 'codebase', 'cite'] AND NOT n.type IN ${pga.literals}
+WHERE p.name IN ['src', 'action', 'formAction', 'poster', 'srcset', 'background', 'ping', 'codebase', 'cite'] AND NOT n.type IN ${pga.literals}
 ${pga.ret("p.name + '='")}` },
+    // .data is the URL only on an <object>; on anything else it is a plain field (a component's data, an event's
+    // payload), so the element must come from createElement('object').
+    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(t:StringLiteral)
+WHERE p.name = 'createElement' AND a.idx = 0 AND lower(t.value) = 'object'
+MATCH (c)${pga.flowsTo(1, 6)}(o:Identifier)${pga.of.object}(m:MemberExpression)${pga.property}(q:Identifier), (m)${pga.of.left}(asg:AssignmentExpression)${pga.right}(n)
+WHERE q.name = 'data' AND NOT n.type IN ${pga.literals}
+RETURN DISTINCT n.id AS id, 'object.data=' AS kind, ${pga.loc()}` },
     { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a0")}(k:StringLiteral), (c)${pga.arguments("a1")}(n)
 WHERE p.name IN ['setAttribute'] AND a0.idx = 0 AND a1.idx = 1 AND k.value IN ['data', 'poster', 'srcset', 'xlink:href', 'background', 'ping', 'codebase', 'cite'] AND NOT n.type IN ${pga.literals}
 ${pga.ret("p.name")}` },
