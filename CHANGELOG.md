@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.3 - 2026-12-13
+
+### Fixed
+
+- Improve coverage for router query sources, navigation sinks, cookie writes, and the browser's global `name`.
+- Distinguish HTML insertion from jQuery text insertion and improve response-body source tracking when bindings are reassigned.
+- Refine insecure randomness detection for secret-bearing headers and cover nonsecret idempotency headers in tests.
+- Classify message-origin allowlist guards according to which branch reaches the handler.
+
 ## 0.2.2 - 2026-12-13
 
 ### Added

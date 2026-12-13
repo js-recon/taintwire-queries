@@ -7,6 +7,8 @@ import { exclusions } from "../lib/env.pgq";
 // Only a name that says the value is a secret: an id, a sample rate or a storage probe made with Math.random() is harmless.
 const secret = "(?i).*(token|sess|sid|nonce|csrf|xsrf|auth|secret|otp|state|key|pass|salt|verifier).*";
 const named = (k: string) => `(coalesce(${k}.name, ${k}.value) =~ '${secret}')`;
+// The standard Idempotency-Key header identifies retries of a request.
+const secretHeader = (k: string) => `${named(k)} AND lower(coalesce(${k}.name, ${k}.value)) <> 'idempotency-key'`;
 
 /** Math.random()-derived value stored or sent as a token */
 export const sink: PGSelector = {
@@ -27,16 +29,16 @@ WHERE p.name = 'setItem' AND a.idx = 1 AND a0.idx = 0 AND NOT n.type IN ${pga.li
 ${pga.ret("'setItem'")}` },
         // xhr.setRequestHeader("X-Session", v), x.headers.set("X-Session", v)
         { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n), (c)${pga.arguments("a0")}(k)
-WHERE a.idx = 1 AND a0.idx = 0 AND NOT n.type IN ${pga.literals} AND ${named("k")}
+WHERE a.idx = 1 AND a0.idx = 0 AND NOT n.type IN ${pga.literals} AND ${secretHeader("k")}
   AND (p.name = 'setRequestHeader' OR (p.name IN ['set', 'append'] AND EXISTS { MATCH (cm)-[:SON {key: 'object'}]->(zh)-[:SON {key: 'property'}]->(zp) WHERE zp.name = 'headers' }))
 ${pga.ret("p.name")}` },
         // { headers: { "X-Session": v } }, new Headers({ ... }), x.headers.Authorization = v
         { query: `MATCH (op:ObjectProperty)${pga.key}(k), (op)${pga.value}(n)
-WHERE NOT n.type IN ${pga.literals} AND ${named("k")}
+WHERE NOT n.type IN ${pga.literals} AND ${secretHeader("k")}
   AND EXISTS { MATCH (zh:ObjectProperty)-[:SON {key: 'key'}]->(zk), (zh)-[:SON {key: 'value'}]->(zo)-[:SON {key: 'properties'}]->(op) WHERE zk.name = 'headers' }
 ${pga.ret("'headers:'")}` },
         { query: `MATCH (asg:AssignmentExpression)${pga.left}(l:MemberExpression)${pga.property}(p:Identifier), (asg)${pga.right}(n), (l)${pga.object}(:MemberExpression)${pga.property}(h:Identifier)
-WHERE h.name = 'headers' AND NOT n.type IN ${pga.literals} AND ${named("p")}
+WHERE h.name = 'headers' AND NOT n.type IN ${pga.literals} AND ${secretHeader("p")}
 ${pga.ret("p.name + '='")}` },
     ],
 };

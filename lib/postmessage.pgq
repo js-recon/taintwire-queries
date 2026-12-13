@@ -23,6 +23,12 @@ WHERE zw.file = ${x}.file
   AND NOT EXISTS { MATCH (zf) WHERE zf.type IN ${pga.functions} AND zf.file = ${x}.file AND zf.startOffset <= ${x}.startOffset AND zf.endOffset >= ${x}.endOffset
     AND NOT (zf.startOffset <= zw.startOffset AND zf.endOffset >= zw.endOffset) } }`;
 
+/** An allowlist test the wrong way round: `if (!allowed.includes(e.origin)) { ...handle... }` runs the handler for every
+ * origin except the allowed ones. A negated test whose branch starts with return/throw is a real check. */
+const invertedOriginTest = (c: string) => `EXISTS { MATCH (zi)-[:SON {key: 'test'}]->(zu)-[:SON {key: 'argument'}]->(${c}), (zi)-[:SON {key: 'consequent'}]->(zq)
+  WHERE zi.type = 'IfStatement' AND zu.type = 'UnaryExpression' AND zu.operator = '!' AND NOT zq.type IN ['ReturnStatement', 'ThrowStatement']
+    AND NOT EXISTS { MATCH (zq)-[:SON {key: 'body', idx: 0}]->(zr) WHERE zr.type IN ['ReturnStatement', 'ThrowStatement'] } }`;
+
 /**
  * The function body checks where the message came from with a check that can't be bypassed by a look-alike origin:
  * e.origin / e.source compared with ===, !==, == or !=, or e.origin passed to a call (allowed.has(e.origin),
@@ -34,7 +40,8 @@ WHERE zm.type = 'MemberExpression' AND zp.name IN ['origin', 'source'] AND zb.ty
   AND zm.file = ${f}.file AND zm.startOffset > ${f}.startOffset AND zm.endOffset <= ${f}.endOffset }
  OR EXISTS { MATCH (${f})-[:SON {key: 'body'}]->(zy), (zm)-[:SON {key: 'property'}]->(zp), (zc)-[:SON {key: 'arguments'}]->(zm)
 WHERE zm.type = 'MemberExpression' AND zp.name = 'origin' AND zc.type IN ['CallExpression', 'NewExpression']
-  AND zm.file = ${f}.file AND zm.startOffset > ${f}.startOffset AND zm.endOffset <= ${f}.endOffset })`;
+  AND zm.file = ${f}.file AND zm.startOffset > ${f}.startOffset AND zm.endOffset <= ${f}.endOffset
+  AND NOT ${invertedOriginTest("zc")} })`;
 
 /** The handler argument of addEventListener("message", h), or the value assigned to onmessage. */
 export const handler: PGSelector = {
@@ -58,7 +65,7 @@ RETURN h.id AS id` },
     ],
 };
 
-/** The listener function itself: the handler when it's a function literal, or the function a handler name refers to. Listeners that check e.origin/e.source (see originChecked) are left out. */
+/** The listener function itself: the handler when it's a function literal, or the function a handler name refers to. Listeners that check e.origin/e.source (see originChecked) are left out, unless the allowlist test is inverted. */
 export const listener: PGSelector = {
     uses: { handler },
     cypher: [

@@ -20,7 +20,8 @@ ${pga.ret("'location'")}`,
 
 /** The whole page URL (location or location.href, also through window./document.) that a regex takes parts of:
  * `/url=(.+)/.exec(location)`, `location.href.match(...)`. A capture group is the query or fragment, not the current URL. */
-const wholeUrl = `(${pga.named("n", "location")} OR EXISTS { MATCH (n)${pga.property}(hp:Identifier), (n)${pga.object}(ho) WHERE hp.name = 'href' AND ${pga.named("ho", "location", "hq")} })`;
+const wholeUrlOf = (v: string) => `(${pga.named(v, "location", `${v}q`)} OR EXISTS { MATCH (${v})${pga.property}(${v}hp:Identifier), (${v})${pga.object}(${v}ho) WHERE ${v}hp.name = 'href' AND ${pga.named(`${v}ho`, "location", `${v}hq`)} })`;
+const wholeUrl = wholeUrlOf("n");
 const locationRegex = {
     query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n)
 WHERE p.name = 'exec' AND a.idx = 0 AND ${wholeUrl}
@@ -42,25 +43,81 @@ export const wholeUrlRead: PGSelector = {
 ${pga.ret("'location'")}` },
 };
 
-/** A URL the page was loaded with: location.hash/search/href (also through window./document.location), document.URL/documentURI/referrer/baseURI, new URL(location), and regex parts of the whole URL. */
-export const urlRead: PGSelector = { cypher: [pageUrl(["hash", "search", "href"]).cypher, locationObject, locationRegex] };
+/** Router query parameters: the query of Next's useRouter() / Vue's useRoute() and $route, and useSearchParams().get(k). */
+const routerQuery = [
+    { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier), (n)${pga.object}(o)
+WHERE p.name = 'query' AND (${pga.hookValue("o", ["useRouter", "useRoute"])} OR ${pga.named("o", "$route")})
+${pga.ret("'router.query'")}` },
+    { query: `MATCH ${pga.methodCall()}, (cm)${pga.object}(o)
+WHERE p.name IN ['get', 'getAll'] AND ${pga.hookValue("o", ["useSearchParams"])}
+${pga.ret("'useSearchParams'", "c")}` },
+    // Taint doesn't follow a destructuring pattern: `const { next: e } = useRouter().query` starts at e.
+    { query: `MATCH (d:VariableDeclarator)${pga.id}(:ObjectPattern)${pga.properties}(:ObjectProperty)${pga.value}(n:Identifier), (d)${pga.init}(m:MemberExpression)${pga.property}(p:Identifier), (m)${pga.object}(o)
+WHERE p.name = 'query' AND (${pga.hookValue("o", ["useRouter", "useRoute"])} OR ${pga.named("o", "$route")})
+${pga.ret("'router.query'")}` },
+    // A minified route hook keeps no name: `const { query: t } = h()`. A query that is called (Apollo's client.query) is
+    // a function, not the route's query.
+    { query: `MATCH (d:VariableDeclarator)${pga.id}(:ObjectPattern)${pga.properties}(pr:ObjectProperty)${pga.key}(k:Identifier), (pr)${pga.value}(n:Identifier), (d)${pga.init}(c:CallExpression)
+WHERE k.name = 'query' AND NOT EXISTS { MATCH (c)-[:SON {key: 'arguments'}]->() }
+  AND NOT EXISTS { MATCH (zr)-[:REFERS_TO]->(n), (zc)-[:SON {key: 'callee'}]->(zr) }
+${pga.ret("'router.query'")}` },
+];
+
+/** The query or fragment of a URL object made from the page URL: `new URL(location.href).searchParams`, `.hash`, `.search`. */
+const pageUrlObjectParts = {
+    query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier), (n)${pga.object}(o)
+WHERE p.name IN ['searchParams', 'hash', 'search'] AND (
+  EXISTS { MATCH (o)-[:SON {key: 'callee'}]->(zk), (o)-[:SON {key: 'arguments', idx: 0}]->(zu) WHERE o.type = 'NewExpression' AND zk.name = 'URL' AND ${wholeUrlOf("zu")} }
+  OR EXISTS { MATCH (o)-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zdecl)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'callee'}]->(zk), (zn)-[:SON {key: 'arguments', idx: 0}]->(zu)
+    WHERE zdecl.type = 'VariableDeclarator' AND zn.type = 'NewExpression' AND zk.name = 'URL' AND ${wholeUrlOf("zu")} })
+${pga.ret("'url.' + p.name")}`,
+};
+
+/** A URL the page was loaded with: location.hash/search/href (also through window./document.location), document.URL/documentURI/referrer/baseURI, new URL(location), regex parts of the whole URL, and router query parameters. */
+export const urlRead: PGSelector = { cypher: [pageUrl(["hash", "search", "href"]).cypher, locationObject, locationRegex, ...routerQuery] };
 
 /** urlRead without location.href and the whole location object (navigating to them is a no-op, so redirect rules leave
- * them out), except their regex parts. */
-export const urlReadNoHref: PGSelector = { cypher: [pageUrl(["hash", "search"]).cypher, locationRegex, locationMatch] };
+ * them out), except their regex parts and the query or fragment of a URL object made from them. */
+export const urlReadNoHref: PGSelector = { cypher: [pageUrl(["hash", "search"]).cypher, locationRegex, locationMatch, pageUrlObjectParts, ...routerQuery] };
 
-/** window.name, which survives cross-origin navigation. */
+/** window.name, which survives cross-origin navigation, also read as the bare global `name` (no declaration in scope). */
 export const windowName: PGSelector = {
-    cypher: { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier), (n)${pga.object}(o:Identifier)
+    cypher: [
+        { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier), (n)${pga.object}(o:Identifier)
 WHERE o.name = 'window' AND p.name = 'name'
 ${pga.ret("p.name")}` },
+        { query: `MATCH (n:Identifier) WHERE n.name = 'name' AND ${pga.isGlobal("n")}
+  AND NOT EXISTS { MATCH (zp)-[zs:SON]->(n) WHERE zs.key IN ['property', 'key', 'id', 'params', 'param', 'label', 'local', 'imported', 'exported', 'meta']
+    OR (zs.key = 'left' AND zp.type = 'AssignmentExpression') }
+${pga.ret("'name'")}` },
+    ],
 };
+
+// jQuery .text() reads a DOM selection. For a mutable binding, every use
+// must be a member receiver to rule out replacing the selection.
+const jqueryFactory = (callee: string) => `${callee}.name IN ['$', 'jQuery'] AND ${pga.isGlobal(callee)}`;
+const jqueryBinding = (receiver: string) => `(${receiver})${pga.refersTo}(binding:Identifier)<-[:SON {key: 'id'}]-(decl:VariableDeclarator)<-[:SON {key: 'declarations'}]-(statement:VariableDeclaration),
+    (decl)${pga.init}${pga.call("init", "jqName")}`;
+const stableJqueryBinding = `${jqueryFactory("jqName")} AND (statement.props CONTAINS '"kind":"const"' OR NOT EXISTS {
+    MATCH (other:Identifier)${pga.refersTo}(binding)
+    WHERE NOT EXISTS { MATCH (:MemberExpression)${pga.object}(other) }
+  })`;
 
 /** A response body: res.json()/res.text() and xhr.responseText/responseXML reads. */
 export const responseBody: PGSelector = {
     cypher: [
-        { query: `MATCH ${pga.methodCall()}
+        { query: `MATCH ${pga.methodCall()}, (cm)${pga.object}(receiver)
 WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (c)${pga.arguments()}() }
+  AND (p.name <> 'text' OR (
+    NOT EXISTS { MATCH (receiver)${pga.callee}(jqName:Identifier)
+      WHERE receiver.type = 'CallExpression' AND ${jqueryFactory("jqName")} }
+    AND NOT EXISTS { MATCH ${jqueryBinding("receiver")} WHERE ${stableJqueryBinding} }
+    AND NOT EXISTS {
+      MATCH (receiver)${pga.callee}(finder:MemberExpression)${pga.property}(method:Identifier),
+        (finder)${pga.object}(selection:Identifier), ${jqueryBinding("selection")}
+      WHERE receiver.type = 'CallExpression' AND method.name = 'find' AND ${stableJqueryBinding}
+    }
+  ))
 ${pga.ret("p.name", "c")}` },
         { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier)
 WHERE p.name IN ['responseText', 'responseXML'] AND NOT EXISTS { MATCH (asg)-[s:SON]->(n) WHERE s.key = 'left' AND asg.type = 'AssignmentExpression' }
