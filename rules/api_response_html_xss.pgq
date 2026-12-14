@@ -82,20 +82,36 @@ const attackerRequest: PGSelector = {
 };
 /** Responses of a request whose URL an attacker value reaches. */
 const attackerResponse: PGSelector = { uses: { req: attackerRequest }, cypher: linked("u.id IN $req") };
-/** Responses tied to their request (any URL). */
-const linkedResponse: PGSelector = { cypher: linked("true") };
+/**
+ * The request URL u names a vendor host or a static file, read off the string literals in u (or, when u is a name, in
+ * its initializer): a literal that starts with a scheme or "//" and a dotted host (an absolute URL: a vendor's host,
+ * as the page's own host is not known here), a literal with a static-file extension (.html, .htm, .svg, .js, .mjs,
+ * .json, .xml, .css, .txt, .tpl, .tmpl, before any query or fragment), or an oEmbed endpoint. A same-origin path
+ * such as "/api/comment" is none of these: the app's own API, the stored XSS case, stays reported.
+ * shortcut: an absolute URL to the page's own host counts as a vendor host; upgrade if the page origin is known.
+ * Label-free and joined by offsets: a TemplateElement label may be missing from the graph.
+ */
+const STATIC = "(?i).*[.](html?|svg|m?js|json|xml|css|txt|tpl|tmpl)([?#].*)?";
+const VENDOR = "(?i)(https?:)?//[a-z0-9-]+([.][a-z0-9-]+)+([/?#].*)?";
+const OEMBED = "(?i).*oembed.*";
+const fixedLiteral = (l: string) => `${l}.type IN ['StringLiteral', 'TemplateElement'] AND (${l}.value =~ '${STATIC}' OR ${l}.value =~ '${VENDOR}' OR ${l}.value =~ '${OEMBED}')`;
+const fixedTarget = `(EXISTS { MATCH (zl) WHERE zl.file = u.file AND zl.startOffset >= u.startOffset AND zl.endOffset <= u.endOffset AND ${fixedLiteral("zl")} }
+  OR EXISTS { MATCH (u)-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zv)-[:SON {key: 'init'}]->(zi), (zl)
+    WHERE zl.file = zi.file AND zl.startOffset >= zi.startOffset AND zl.endOffset <= zi.endOffset AND ${fixedLiteral("zl")} })`;
+/** Responses tied to a request for a vendor host or a static file. */
+const vendorResponse: PGSelector = { cypher: linked(fixedTarget) };
 /** The same, plus one row that is always there, so a selector that `uses` it still runs when it has no response. */
-const linkedIds: PGSelector = { cypher: [...linked("true"), { query: `MATCH (z:Program) RETURN z.id AS id LIMIT 1` }] };
-/** Response reads not tied to a request (an xhr passed in, this.xhr): what is fetched is not known. */
+const vendorIds: PGSelector = { cypher: [...linked(fixedTarget), { query: `MATCH (z:Program) RETURN z.id AS id LIMIT 1` }] };
+/** Every other response read: of the app's own API, or not tied to a request (an xhr passed in, this.xhr). */
 const otherResponse: PGSelector = {
-    uses: { resp: responseBody, tied: linkedIds },
+    uses: { resp: responseBody, tied: vendorIds },
     cypher: { query: `MATCH (n) WHERE n.id IN $resp AND NOT n.id IN $tied ${pga.ret("'response'")}` },
 };
 
-/** Every response of a request tied here is one no URL, window.name or message value reaches (attackerResponse comes first). */
+/** A response of a vendor host or static file that no URL, window.name or message value reaches (attackerResponse comes first). */
 const fixedRequest: PGCypher = {
     query: `MATCH (s) WHERE s.id = $source
-RETURN s.id AS id, 'request' AS kind, 'the request URL is not built from a URL, window.name or message value' AS text, '${REASON.request}' AS barrier, ${pga.loc("s")}`,
+RETURN s.id AS id, 'request' AS kind, 'a vendor host or static file, and the request URL is not built from a URL, window.name or message value' AS text, '${REASON.request}' AS barrier, ${pga.loc("s")}`,
 };
 
 const sinks = [...htmlSinks, ...frameworkHtmlSinks, ...jsExecSinks];
@@ -105,19 +121,19 @@ const flow = (from: PGSelector, extra: PGCypher[] = []): PGSelector => ({
 
 /**
  * response data reaches an HTML or JavaScript execution sink. A sink is reported once, by the first selector that
- * reaches it: a response whose request URL an attacker value reaches, then a response whose request is not known,
- * and last a response of a request no attacker value reaches, with a barrier.
+ * reaches it: a response whose request URL an attacker value reaches, then the app's own API and responses whose
+ * request is not known, and last a response of a vendor host or static file no attacker value reaches, with a barrier.
  */
 export const sink: PGSelector = flow(attackerResponse);
 export const unknownRequest: PGSelector = flow(otherResponse);
-export const ownRequest: PGSelector = flow(linkedResponse, [fixedRequest]);
+export const ownRequest: PGSelector = flow(vendorResponse, [fixedRequest]);
 
 export default {
     id: "api_response_html_xss",
     name: `Stored XSS: HTTP response data reaches an HTML or JavaScript execution sink`,
     severity: "medium",
     message: `response data reaches an HTML or JavaScript execution sink`,
-    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS; if a URL, window.name or message value reaches the request URL, the attacker picks what is fetched. A response whose request URL no such value reaches (a fixed endpoint, the page's own origin, a vendor's API) is reported with a barrier. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
+    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS; if a URL, window.name or message value reaches the request URL, the attacker picks what is fetched. A response of a vendor host, a static file (template, sprite, script) or an oEmbed endpoint whose request URL no such value reaches is reported with a barrier; the app's own API stays reported. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink, unknownRequest, ownRequest],

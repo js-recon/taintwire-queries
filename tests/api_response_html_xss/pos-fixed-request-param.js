@@ -1,9 +1,9 @@
-// An SVG sprite polyfill fetches each <use> element's sprite file and parses it: the xhr reaches the reader through
-// an IIFE parameter. Reported with a barrier.
+// An SVG sprite loader fetches the bundled sprite file and parses it: the xhr reaches the reader through an IIFE
+// parameter. Reported with a barrier (a static .svg file).
 var cache = {};
 var uses = document.getElementsByTagName("use");
 for (var i = 0; i < uses.length; i++) {
-    var base = (uses[i].getAttribute("href") || "").split("#")[0];
+    var base = "/assets/icons.svg";
     if (base && !cache[base]) {
         var xhr = new XMLHttpRequest();
         cache[base] = xhr;
