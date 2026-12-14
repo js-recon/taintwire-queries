@@ -1,0 +1,1 @@
+["check: equals \"child\"", "check: is truthy", "if: must be true", "one-shot: the listener removes itself at the first reply"]

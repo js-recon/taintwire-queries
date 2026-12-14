@@ -1,7 +1,8 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { messageData } from "../lib/postmessage.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { pga } from "../lib/pga.pgq";
 import {
     frameworkHtmlSinks,
     scriptSinks,
@@ -13,9 +14,23 @@ import {
     prototypePollutionSinks,
 } from "../lib/sinks.pgq";
 
+/**
+ * The listener removes itself: a function declaration that calls removeEventListener("message", <its own name>),
+ * as a handler added to wait for one reply (from a popup or frame the page just opened) does. An annotation, not a
+ * barrier: until that reply arrives, any window can answer first.
+ */
+const oneShot: PGCypher = {
+    query: `MATCH (s) WHERE s.id = $source
+MATCH (f) WHERE f.type = 'FunctionDeclaration' AND f.file = s.file AND f.startOffset < s.startOffset AND f.endOffset >= s.endOffset
+MATCH (f)-[:SON {key: 'id'}]->(fid:Identifier)<-[:REFERS_TO]-(h:Identifier)<-[a1:SON {key: 'arguments'}]-(c:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(cp:Identifier), (c)-[a0:SON {key: 'arguments'}]->(t)
+WHERE cp.name = 'removeEventListener' AND a1.idx = 1 AND a0.idx = 0 AND t.value = 'message'
+  AND c.file = f.file AND c.startOffset > f.startOffset AND c.endOffset <= f.endOffset
+RETURN DISTINCT c.id AS id, 'one-shot' AS kind, 'the listener removes itself at the first reply' AS text, ${pga.loc("c")}`,
+};
+
 /** message event data reaches a sensitive sink */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, oneShot],
     exclusions,
     from: messageData,
     mode: "deep",
