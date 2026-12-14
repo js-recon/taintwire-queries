@@ -29,6 +29,7 @@ export const WHY = {
     css: "the value is the text of a <style> element: CSS (a weaker CSS-injection bug), never parsed as HTML or run as script",
     image: "the value is the src of an image: the browser only fetches an image, no script runs and nothing navigates",
     header: "the value goes into a fixed language or locale request header, which changes no request semantics, and fetch/XHR reject CR/LF in it",
+    base: "the value is only the base of new URL(<fixed name>, base): the result keeps that origin and the fixed file name, the page URL picks at most its directory",
 } as const;
 export type Kind = keyof typeof WHY;
 
@@ -43,6 +44,7 @@ export const SINK: Kind[] = ["sink"];
 export const CSS: Kind[] = ["css"];
 export const IMAGE: Kind[] = ["image"];
 export const HEADER: Kind[] = ["header"];
+export const BASE: Kind[] = ["base"];
 export const NONE: Kind[] = [];
 
 /** The reason when the Cypher expression `kind` is one of `kinds`, else NULL. Equality, not IN: see oneOf. */
