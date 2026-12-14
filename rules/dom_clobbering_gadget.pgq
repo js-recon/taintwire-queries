@@ -3,11 +3,14 @@ import { clobberable } from "../lib/sources.pgq";
 import { scriptSinks, htmlSinks, navigationSinks, linkSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { imageConfinements } from "../lib/confinements.pgq";
+import { IMAGE } from "../lib/barriers.pgq";
 
 /** clobberable global reaches a script, HTML or navigation sink */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
+    confinements: imageConfinements(IMAGE),
     from: clobberable,
     mode: "deep",
     maxHops: 8,

@@ -3,11 +3,14 @@ import { storedValue } from "../lib/sources.pgq";
 import { htmlSinks, frameworkHtmlSinks, jsExecSinks, scriptSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { htmlConfinements } from "../lib/confinements.pgq";
+import { CSS } from "../lib/barriers.pgq";
 
 /** stored value reaches an HTML or JavaScript execution sink */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
+    confinements: htmlConfinements(CSS),
     from: storedValue,
     mode: "deep",
     maxHops: 8,

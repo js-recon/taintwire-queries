@@ -3,11 +3,14 @@ import { urlRead } from "../lib/sources.pgq";
 import { requestHeaderSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { headerConfinements } from "../lib/confinements.pgq";
+import { HEADER } from "../lib/barriers.pgq";
 
 /** URL-derived value reaches a request header */
 export const sink: PGSelector = {
     interceptors,
     exclusions,
+    confinements: headerConfinements(HEADER),
     from: urlRead,
     mode: "deep",
     maxHops: 8,

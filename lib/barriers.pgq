@@ -26,6 +26,9 @@ export const WHY = {
     origin: "the value lands after a fixed origin",
     selector: "a jQuery selector that does not start with <, not parsed as HTML on jQuery >= 1.9",
     sink: "the sink API confines the value (same-origin pushState/replaceState, or a pinned postMessage target)",
+    css: "the value is the text of a <style> element: CSS (a weaker CSS-injection bug), never parsed as HTML or run as script",
+    image: "the value is the src of an image: the browser only fetches an image, no script runs and nothing navigates",
+    header: "the value goes into a fixed language or locale request header, which changes no request semantics, and fetch/XHR reject CR/LF in it",
 } as const;
 export type Kind = keyof typeof WHY;
 
@@ -37,6 +40,9 @@ export const RESOURCE: Kind[] = ["fragment"];
 export const REQUEST: Kind[] = ["query", "fragment"];
 export const SELECTOR: Kind[] = ["selector"];
 export const SINK: Kind[] = ["sink"];
+export const CSS: Kind[] = ["css"];
+export const IMAGE: Kind[] = ["image"];
+export const HEADER: Kind[] = ["header"];
 export const NONE: Kind[] = [];
 
 /** The reason when the Cypher expression `kind` is one of `kinds`, else NULL. Equality, not IN: see oneOf. */

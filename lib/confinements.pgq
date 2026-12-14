@@ -14,7 +14,11 @@
 //   host      the value is read as .hostname/.host/.origin off the page's own URL (location.href, document.URL,
 //             new URL(location)), so it is this page's host, not one the attacker picks
 //   sink      the sink API confines the value: history.pushState/replaceState (same-origin URLs only, the browser
-//             throws otherwise) and postMessage(v, origin) with a pinned origin
+//             throws otherwise) and postMessage(v, origin) with a pinned origin (also the origin this script was
+//             loaded from, through a module export getter)
+//   css       el.innerHTML = v on a <style> element: raw text, CSS only, never parsed as HTML
+//   image     el.src = v on new Image() or an <img> this code makes: it only loads an image
+//   header    a request header with a fixed name; a barrier only for a language/locale name
 //
 // The string kinds are read at the last +, template or .concat() on $path (the one nearest the sink): a later
 // concat decides where the value lands, so an earlier one doesn't count. The chain is cut into its leaf parts,
@@ -26,7 +30,7 @@
 // character). A tainted part is one that holds a $flow node, so a prefix part tainted by the same source ends the prefix.
 import type { PGCypher } from "@js-recon/taintwire";
 import { pga } from "./pga.pgq";
-import { type Kind, RESOURCE, kindBarrier, resourceSink } from "./barriers.pgq";
+import { type Kind, RESOURCE, WHY, kindBarrier, resourceSink } from "./barriers.pgq";
 
 /** `, <expr> AS barrier`, or nothing when the expression is NULL (the row is an annotation only). */
 const barrier = (expr: string) => (expr === "NULL" ? "" : `, ${expr} AS barrier`);
@@ -252,6 +256,35 @@ UNION
 ${ownTargetVia("MATCH (o)-[:REFERS_TO]->(od)<-[:SON {key: 'id'}]-(odv)-[:SON {key: 'init'}]->(t)", kinds)}`,
 });
 
+/** x.src with x = document.currentScript, or a name bound to it (s = document.currentScript; s.src). */
+const scriptSrc = (x: string) => `(${x}.type = 'MemberExpression' AND EXISTS { MATCH (${x})-[:SON {key: 'property'}]->(${x}q), (${x})-[:SON {key: 'object'}]->(${x}o)
+  WHERE ${x}q.name = 'src' AND (${pga.named(`${x}o`, "currentScript", `${x}p`)}
+    OR EXISTS { MATCH (${x}o)-[:REFERS_TO]->(${x}d)<-[:SON {key: 'id'}]-(${x}v)-[:SON {key: 'init'}]->(${x}i) WHERE ${pga.named(`${x}i`, "currentScript", `${x}r`)} }) })`;
+/**
+ * x.postMessage(v, target) whose target only gets new URL(u).origin with u the URL this script was loaded from
+ * (document.currentScript.src, also behind a name or `null == s ? void 0 : s.src`). The target is followed back
+ * over FLOWS_TO, so a module export getter (webpack's `__webpack_require__.d(exports, { x: () => a })`) is seen
+ * through. Every other value that starts a flow into the target must be a fixed string other than "*", and no
+ * tainted value may flow into it.
+ */
+const scriptOriginTarget = (kinds: Kind[]): PGCypher => ({
+    query: `MATCH (k) WHERE k.id = $sink
+MATCH (c:CallExpression)-[a1:SON {key: 'arguments'}]->(o), (c)-[:SON {key: 'callee'}]->(m:MemberExpression)-[:SON {key: 'property'}]->(p:Identifier)
+WHERE a1.idx = 1 AND p.name = 'postMessage'
+  AND EXISTS { MATCH (c)-[za:SON {key: 'arguments'}]->(zd) WHERE za.idx = 0 AND ${within("k", "zd")} }
+  AND NOT EXISTS { MATCH (zt) WHERE zt.id IN $flow AND ${within("zt", "o")} }
+  AND NOT EXISTS { MATCH (zs)-[:FLOWS_TO* ACYCLIC 1..8]->(o) WHERE zs.id IN $flow }
+MATCH (t)-[:FLOWS_TO* ACYCLIC 1..8]->(o), (t)-[:SON {key: 'property'}]->(tq), (t)-[:SON {key: 'object'}]->(to)-[:SON {key: 'callee'}]->(tf), (to)-[tu:SON {key: 'arguments'}]->(u)
+WHERE t.type = 'MemberExpression' AND tq.name = 'origin' AND to.type = 'NewExpression' AND tf.name = 'URL' AND tu.idx = 0
+  AND (${scriptSrc("u")} OR (u.type = 'Identifier' AND EXISTS { MATCH (u)-[:REFERS_TO]->(ud)<-[:SON {key: 'id'}]-(uv)-[:SON {key: 'init'}]->(ui)
+    WHERE ${scriptSrc("ui")} OR (ui.type = 'ConditionalExpression' AND EXISTS { MATCH (ui)-[ub:SON]->(us) WHERE ub.key IN ['consequent', 'alternate'] AND ${scriptSrc("us")} }) }))
+// every value that starts a flow into the target is that origin or a fixed string other than "*" ("" makes postMessage throw)
+// shortcut: a start more than 8 flow hops back is not seen; upgrade if a confined target turns out to have one.
+  AND NOT EXISTS { MATCH (zr)-[:FLOWS_TO* ACYCLIC 1..8]->(o) WHERE NOT EXISTS { MATCH (zq)-[:FLOWS_TO]->(zr) }
+    AND zr.id <> t.id AND NOT (zr.type = 'StringLiteral' AND zr.value <> '*') }
+RETURN DISTINCT c.id AS id, 'sink' AS kind, 'postMessage only to the origin this script was loaded from' AS text${literalBarrier("sink", kinds)}, ${pga.loc("c")}`,
+});
+
 /**
  * x.hostname / x.host / x.origin read off a $path node x that carries the page's own URL: the source is location.href,
  * document.URL/documentURI/baseURI or the location object, and before the read the value only moves through names,
@@ -277,6 +310,63 @@ RETURN h.id AS id, 'host' AS kind, 'this page ' + hp.name AS text, ${pga.loc("h"
 /** HTML and other non-URL sinks: a value that is only the page's own host. */
 export const hostConfinements: PGCypher[] = [ownHost];
 
+/** document.createElement(<one of tags>), or new Image() for "img", as the value `v` of a write (also x = (y = new Image())). */
+const madeElement = (v: string, tags: string[]) => {
+    const one = (x: string) => `((${x}.type = 'CallExpression' AND EXISTS { MATCH (${x})-[:SON {key: 'callee'}]->(${x}m)-[:SON {key: 'property'}]->(${x}p), (${x})-[${x}a:SON {key: 'arguments'}]->(${x}t)
+  WHERE ${x}p.name = 'createElement' AND ${x}a.idx = 0 AND ${x}t.type = 'StringLiteral' AND lower(${x}t.value) IN ${pga.list(tags)} })${
+        tags.includes("img") ? ` OR (${x}.type = 'NewExpression' AND EXISTS { MATCH (${x})-[:SON {key: 'callee'}]->(${x}f) WHERE ${x}f.name = 'Image' })` : ""
+    })`;
+    return `(${one(v)} OR (${v}.type = 'AssignmentExpression' AND EXISTS { MATCH (${v})-[:SON {key: 'right'}]->(${v}r) WHERE ${one(`${v}r`)} }))`;
+};
+/** getElementById/querySelector(...): an element looked up, not made. */
+const lookupElement = (v: string) =>
+    `(${v}.type = 'CallExpression' AND EXISTS { MATCH (${v})-[:SON {key: 'callee'}]->(${v}m)-[:SON {key: 'property'}]->(${v}p) WHERE ${v}p.name IN ['getElementById', 'querySelector'] })`;
+/**
+ * `e` is a name that some write makes an element of `tags`, and every other write makes one too or, with `lookup`,
+ * looks one up: s = document.getElementById(id); s || ((s = document.createElement("style")).id = id).
+ * shortcut: the looked-up element is taken to be the one this code makes; a member (this.el) isn't followed. Upgrade
+ * if a confined finding writes into another kind of element found by the same id.
+ */
+const elementOf = (e: string, tags: string[], lookup: boolean) => `(${e}.type = 'Identifier'
+ AND EXISTS { MATCH (${e})-[:REFERS_TO]->(zed)<-[:WRITES]-(zew)-[zek:SON]->(zev) WHERE zek.key IN ['right', 'init'] AND ${madeElement("zev", tags)} }
+ AND NOT EXISTS { MATCH (${e})-[:REFERS_TO]->(zfd)<-[:WRITES]-(zfw)
+   WHERE NOT EXISTS { MATCH (zfw)-[zfk:SON]->(zfv) WHERE zfk.key IN ['right', 'init'] AND ${lookup ? `(${madeElement("zfv", tags)} OR ${lookupElement("zfv")})` : madeElement("zfv", tags)} } })`;
+/** el.<prop> = v on an element of `tags`. */
+const elementWrite = (props: string[], tags: string[], lookup: boolean, kind: Kind, text: string, kinds: Kind[]): PGCypher => ({
+    query: `MATCH (k) WHERE k.id = $sink
+MATCH (a:AssignmentExpression)-[:SON {key: 'right'}]->(k), (a)-[:SON {key: 'left'}]->(l:MemberExpression)-[:SON {key: 'property'}]->(lp:Identifier), (l)-[:SON {key: 'object'}]->(e)
+WHERE lp.name IN ${pga.list(props)} AND ${elementOf("e", tags, lookup)}
+RETURN a.id AS id, '${kind}' AS kind, '${text}' AS text${literalBarrier(kind, kinds)}, ${pga.loc("a")}`,
+});
+/** HTML sinks: innerHTML of a <style> element. A raw-text element: the fragment parser reads it all as text, even "</style>". */
+export const htmlConfinements = (kinds: Kind[]): PGCypher[] => [elementWrite(["innerHTML"], ["style"], true, "css", "<style> element text", kinds)];
+/** Link sinks: the src of new Image() or an <img> this code makes (not one looked up: that may be an iframe), which only loads an image. */
+export const imageConfinements = (kinds: Kind[]): PGCypher[] => [elementWrite(["src", "srcset"], ["img"], false, "image", "src of an image", kinds)];
+
+// A language or locale header name: lang, x-language, accept-language, content-language, x-user-locale.
+const LOCALE_HEADER = "([a-z0-9]+[-_])*(lang|language|locale)";
+/**
+ * A request header whose name is fixed, with the value tainted: setRequestHeader/headers.set/append("Name", v),
+ * { Name: v } in a headers object or new Headers(), x.headers.Name = v. Only a language/locale name is a barrier:
+ * another fixed name may still be a token or a method override.
+ */
+export const headerConfinements = (kinds: Kind[]): PGCypher[] => [
+    {
+        query: `MATCH (k) WHERE k.id = $sink
+OPTIONAL MATCH (c)-[ca:SON {key: 'arguments'}]->(k), (c)-[cb:SON {key: 'arguments'}]->(cn), (c)-[:SON {key: 'callee'}]->(cm)-[:SON {key: 'property'}]->(cp)
+  WHERE c.type = 'CallExpression' AND ca.idx = 1 AND cb.idx = 0 AND cn.type = 'StringLiteral' AND cm.type = 'MemberExpression' AND cp.name IN ['setRequestHeader', 'set', 'append']
+OPTIONAL MATCH (op)-[:SON {key: 'value'}]->(k), (op)-[:SON {key: 'key'}]->(ok)
+  WHERE op.type = 'ObjectProperty' AND op.props CONTAINS '"computed":false' AND ok.type IN ['Identifier', 'StringLiteral']
+OPTIONAL MATCH (as)-[:SON {key: 'right'}]->(k), (as)-[:SON {key: 'left'}]->(al)-[:SON {key: 'property'}]->(ap)
+  WHERE as.type = 'AssignmentExpression' AND al.type = 'MemberExpression' AND al.props CONTAINS '"computed":false' AND ap.type = 'Identifier'
+WITH k, coalesce(cn.value, ok.name, ok.value, ap.name) AS name
+WHERE name IS NOT NULL
+RETURN k.id AS id, 'header' AS kind, 'fixed name "' + name + '", only its value' AS text${barrier(
+            kinds.includes("header") ? `CASE WHEN regexp_full_match(lower(name), '${LOCALE_HEADER}') THEN '${WHY.header}' ELSE NULL END` : "NULL"
+        )}, ${pga.loc("k")}`,
+    },
+];
+
 // Each list takes the kinds that are a barrier for the rule (lib/barriers.pgq): the same kinds are reported either
 // way, and only those get a `barrier` reason.
 /** URL sinks (navigation, links, requests, history): where in the URL the value lands, and sinks that confine it. */
@@ -284,4 +374,4 @@ export const confinements = (kinds: Kind[]): PGCypher[] => [urlPosition(kinds), 
 /** jQuery $() sinks: a selector string, not HTML. */
 export const selectorConfinements = (kinds: Kind[]): PGCypher[] => [selectorPosition(kinds), hashSelector(kinds)];
 /** postMessage sinks: a pinned target origin. */
-export const messageConfinements = (kinds: Kind[]): PGCypher[] => [pinnedPostMessage(kinds), ownTarget(kinds)];
+export const messageConfinements = (kinds: Kind[]): PGCypher[] => [pinnedPostMessage(kinds), ownTarget(kinds), scriptOriginTarget(kinds)];
