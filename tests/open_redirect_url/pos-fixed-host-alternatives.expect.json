@@ -1,0 +1,1 @@
+["sanitizer: fixed alternatives: /env=(staging|preview)/i [barrier]", "string: after \"//login.\"", "string: before \".example.com/login?next=\""]
