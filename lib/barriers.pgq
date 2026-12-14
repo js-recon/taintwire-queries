@@ -103,5 +103,6 @@ export const REASON = {
     selfMatch: "the value is only the subject of the regex, assigned to the pattern variable after the pattern is built",
     ownTable: "the key picks a callback this code stored under a random id, or an inherited Object.prototype method",
     detached: "the element belongs to a separate document made by createHTMLDocument, so its href navigates nothing",
+    request: "fixed or own-origin request URL: no URL, window.name or message value reaches the URL of the request this response belongs to",
     recaptcha: "vendor reCAPTCHA VM: the sink is in the reCAPTCHA client, whose obfuscated dispatch runs over its own tables",
 } as const;

@@ -1,30 +1,124 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
-import { responseBody } from "../lib/sources.pgq";
-import { htmlSinks, frameworkHtmlSinks, jsExecSinks } from "../lib/sinks.pgq";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
+import { responseBody, urlRead, windowName } from "../lib/sources.pgq";
+import { messageData } from "../lib/postmessage.pgq";
+import { htmlSinks, frameworkHtmlSinks, jsExecSinks, requestUrlSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
+import { pga } from "../lib/pga.pgq";
 
-/** response data reaches an HTML or JavaScript execution sink */
-export const sink: PGSelector = {
-    interceptors,
-    exclusions,
-    from: responseBody,
+// The request a response belongs to, and its URL u. Joined nodes are label-free where the type may be missing from
+// the graph (a label missing from the graph fails the query).
+const FETCH = `(f)-[:SON {key: 'callee'}]->(ff), (f)-[fa:SON {key: 'arguments'}]->(u)
+WHERE f.type = 'CallExpression' AND fa.idx = 0
+  AND (ff.name = 'fetch' OR EXISTS { MATCH (ff)-[:SON {key: 'property'}]->(ffp), (ff)-[:SON {key: 'object'}]->(ffo) WHERE ffp.name = 'fetch' AND ffo.name IN ['window', 'globalThis', 'self'] })`;
+// The callback names of a request helper's options object: helper({ url, onload(xhr) {...} }).
+const CALLBACKS = pga.list(["onload", "success", "complete", "callback", "done", "load", "onreadystatechange"]);
+/**
+ * Response reads tied to their request: xhr.responseText/responseXML with xhr.open(method, u) on the same binding,
+ * or on a parameter that a call passes that binding to (an IIFE or a resolved call), or on the first parameter of a
+ * request helper's callback next to `url: u` in the same options object,
+ * and res.text()/res.json() where res is `await fetch(u)` (also `yield`, as transpiled async code has it), a name
+ * bound to it, or the first parameter of a `fetch(u).then(...)` callback. `where` filters on u.
+ */
+const linked = (where: string): PGCypher[] => [
+    { query: `MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p:Identifier), (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(d),
+  (c:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(cp:Identifier), (cm)-[:SON {key: 'object'}]->(co:Identifier)-[:REFERS_TO]->(d),
+  (c)-[ca:SON {key: 'arguments'}]->(u)
+WHERE p.name IN ['responseText', 'responseXML'] AND cp.name = 'open' AND ca.idx = 1 AND (${where})
+  AND NOT EXISTS { MATCH (asg)-[s:SON]->(n) WHERE s.key = 'left' AND asg.type = 'AssignmentExpression' }
+WITH DISTINCT n, p
+${pga.ret("p.name")}
+UNION
+MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p:Identifier), (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[pi:SON {key: 'params'}]-(fn),
+  (k)-[ka:SON {key: 'arguments'}]->(a:Identifier)-[:REFERS_TO]->(d),
+  (c:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(cp:Identifier), (cm)-[:SON {key: 'object'}]->(co:Identifier)-[:REFERS_TO]->(d),
+  (c)-[ca:SON {key: 'arguments'}]->(u)
+WHERE p.name IN ['responseText', 'responseXML'] AND cp.name = 'open' AND ca.idx = 1 AND ka.idx = pi.idx AND k.type = 'CallExpression' AND (${where})
+  AND (EXISTS { MATCH (k)-[:CALLS]->(fn) } OR EXISTS { MATCH (k)-[:SON {key: 'callee'}]->(fn) })
+WITH DISTINCT n, p
+${pga.ret("p.name")}
+UNION
+MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p:Identifier), (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[:SON {key: 'params', idx: 0}]-(fn)<-[:SON {key: 'value'}]-(op)-[:SON {key: 'key'}]->(ok),
+  (obj)-[:SON {key: 'properties'}]->(op), (obj)-[:SON {key: 'properties'}]->(uop)-[:SON {key: 'key'}]->(uk), (uop)-[:SON {key: 'value'}]->(u)
+WHERE p.name IN ['responseText', 'responseXML'] AND ok.name IN ${CALLBACKS} AND uk.name = 'url' AND (${where})
+WITH DISTINCT n, p
+${pga.ret("p.name")}` },
+    { query: `MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r)
+WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() }
+MATCH (r)-[:REFERS_TO]->(d)<-[:SON {key: 'id'}]-(v)-[:SON {key: 'init'}]->(f)
+MATCH ${FETCH} AND (${where})
+WITH DISTINCT n, p
+${pga.ret("p.name")}
+UNION
+MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r)
+WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() }
+MATCH (r)-[:REFERS_TO]->(d)<-[:SON {key: 'id'}]-(v)-[:SON {key: 'init'}]->(i)-[:SON {key: 'argument'}]->(f)
+WHERE i.type IN ['AwaitExpression', 'YieldExpression']
+MATCH ${FETCH} AND (${where})
+WITH DISTINCT n, p
+${pga.ret("p.name")}
+UNION
+MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r)
+WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() } AND r.type IN ['AwaitExpression', 'YieldExpression']
+MATCH (r)-[:SON {key: 'argument'}]->(f)
+MATCH ${FETCH} AND (${where})
+WITH DISTINCT n, p
+${pga.ret("p.name")}
+UNION
+MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r:Identifier)-[:REFERS_TO]->(d)<-[:SON {key: 'params', idx: 0}]-(fn)<-[ta:SON {key: 'arguments'}]-(t:CallExpression)-[:SON {key: 'callee'}]->(tm:MemberExpression)-[:SON {key: 'property'}]->(tp:Identifier), (tm)-[:SON {key: 'object'}]->(f)
+WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() } AND ta.idx = 0 AND tp.name = 'then'
+MATCH ${FETCH} AND (${where})
+WITH DISTINCT n, p
+${pga.ret("p.name")}` },
+];
+
+/** Request URLs that a URL, window.name or message value reaches, also as the `url` of an options object. */
+const attackerRequest: PGSelector = {
+    from: [urlRead, windowName, messageData],
     mode: "deep",
     maxHops: 8,
-    cypher: [
-        ...htmlSinks,
-        ...frameworkHtmlSinks,
-        ...jsExecSinks,
-    ],
+    cypher: [...requestUrlSinks, { query: `MATCH (op)-[:SON {key: 'key'}]->(k:Identifier), (op)-[:SON {key: 'value'}]->(n) WHERE op.type = 'ObjectProperty' AND k.name = 'url' ${pga.ret("'url'")}` }],
 };
+/** Responses of a request whose URL an attacker value reaches. */
+const attackerResponse: PGSelector = { uses: { req: attackerRequest }, cypher: linked("u.id IN $req") };
+/** Responses tied to their request (any URL). */
+const linkedResponse: PGSelector = { cypher: linked("true") };
+/** The same, plus one row that is always there, so a selector that `uses` it still runs when it has no response. */
+const linkedIds: PGSelector = { cypher: [...linked("true"), { query: `MATCH (z:Program) RETURN z.id AS id LIMIT 1` }] };
+/** Response reads not tied to a request (an xhr passed in, this.xhr): what is fetched is not known. */
+const otherResponse: PGSelector = {
+    uses: { resp: responseBody, tied: linkedIds },
+    cypher: { query: `MATCH (n) WHERE n.id IN $resp AND NOT n.id IN $tied ${pga.ret("'response'")}` },
+};
+
+/** Every response of a request tied here is one no URL, window.name or message value reaches (attackerResponse comes first). */
+const fixedRequest: PGCypher = {
+    query: `MATCH (s) WHERE s.id = $source
+RETURN s.id AS id, 'request' AS kind, 'the request URL is not built from a URL, window.name or message value' AS text, '${REASON.request}' AS barrier, ${pga.loc("s")}`,
+};
+
+const sinks = [...htmlSinks, ...frameworkHtmlSinks, ...jsExecSinks];
+const flow = (from: PGSelector, extra: PGCypher[] = []): PGSelector => ({
+    interceptors: [...interceptors, ...extra], exclusions, from, mode: "deep", maxHops: 8, cypher: sinks,
+});
+
+/**
+ * response data reaches an HTML or JavaScript execution sink. A sink is reported once, by the first selector that
+ * reaches it: a response whose request URL an attacker value reaches, then a response whose request is not known,
+ * and last a response of a request no attacker value reaches, with a barrier.
+ */
+export const sink: PGSelector = flow(attackerResponse);
+export const unknownRequest: PGSelector = flow(otherResponse);
+export const ownRequest: PGSelector = flow(linkedResponse, [fixedRequest]);
 
 export default {
     id: "api_response_html_xss",
     name: `Stored XSS: HTTP response data reaches an HTML or JavaScript execution sink`,
     severity: "medium",
     message: `response data reaches an HTML or JavaScript execution sink`,
-    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
+    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS; if a URL, window.name or message value reaches the request URL, the attacker picks what is fetched. A response whose request URL no such value reaches (a fixed endpoint, the page's own origin, a vendor's API) is reported with a barrier. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
-    return: [sink],
+    return: [sink, unknownRequest, ownRequest],
 } satisfies PGRule;
