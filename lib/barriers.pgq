@@ -93,5 +93,6 @@ export const REASON = {
     fixed: "only fixed alternatives are captured",
     allowlist: "the value is replaced unless it is a key of a fixed table or equals a fixed value",
     selfMatch: "the value is only the subject of the regex, assigned to the pattern variable after the pattern is built",
+    ownTable: "the key picks a callback this code stored under a random id, or an inherited Object.prototype method",
     detached: "the element belongs to a separate document made by createHTMLDocument, so its href navigates nothing",
 } as const;
