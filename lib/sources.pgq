@@ -103,6 +103,19 @@ const stableJqueryBinding = `${jqueryFactory("jqName")} AND (statement.props CON
     WHERE NOT EXISTS { MATCH (:MemberExpression)${pga.object}(other) }
   })`;
 
+// jQuery traversal methods: a fetch Response has none of them, so .text() on their result reads DOM text.
+const TRAVERSAL = pga.list(["next", "prev", "parent", "parents", "closest", "children", "siblings", "eq", "first", "last", "contents"]);
+/**
+ * The receiver of .text() is a DOM selection, whatever the jQuery function is called: a traversal call (`t(this).next()`),
+ * `.find("<selector>")` (not an array's .find(fn)), or a call on an id or class selector string
+ * (`(0, jq.default)("#title")`), which no request takes as its URL. Joined nodes are label-free: a label missing from
+ * the graph fails the query.
+ */
+const domSelection = (r: string) => `(EXISTS { MATCH (${r})-[:SON {key: 'callee'}]->(zm)-[:SON {key: 'property'}]->(zp) WHERE ${r}.type = 'CallExpression' AND zm.type = 'MemberExpression' AND zp.name IN ${TRAVERSAL} }
+  OR EXISTS { MATCH (${r})-[:SON {key: 'callee'}]->(zm)-[:SON {key: 'property'}]->(zp), (${r})-[za:SON {key: 'arguments'}]->(zl)
+    WHERE ${r}.type = 'CallExpression' AND zm.type = 'MemberExpression' AND zp.name = 'find' AND za.idx = 0 AND zl.type = 'StringLiteral' }
+  OR EXISTS { MATCH (${r})-[za:SON {key: 'arguments'}]->(zl) WHERE ${r}.type = 'CallExpression' AND za.idx = 0 AND zl.type = 'StringLiteral' AND zl.value =~ '[#.][A-Za-z_][-A-Za-z0-9_]*' })`;
+
 /** A response body: res.json()/res.text() and xhr.responseText/responseXML reads. */
 export const responseBody: PGSelector = {
     cypher: [
@@ -117,6 +130,7 @@ WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (c)${pga.arguments()}() 
         (finder)${pga.object}(selection:Identifier), ${jqueryBinding("selection")}
       WHERE receiver.type = 'CallExpression' AND method.name = 'find' AND ${stableJqueryBinding}
     }
+    AND NOT ${domSelection("receiver")}
   ))
 ${pga.ret("p.name", "c")}` },
         { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier)
