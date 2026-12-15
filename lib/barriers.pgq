@@ -116,4 +116,5 @@ export const REASON = {
     settingKey: "the key names a tracking, attribution, debug, log-level or version setting, not a credential; a read of it into an HTML or script sink is reported by stored_dom_xss",
     analyticsHeader: "the value goes into a fixed analytics or referrer request header, which the server only records, and fetch/XHR reject CR/LF in it",
     fixedChoice: "the check only picks between values the code fixes, so a bypass switches to another fixed value and grants nothing",
+    parseOnlyTested: "the parsed value is dropped or only tested for truthiness, a validity check: no parsed field reaches the page",
 } as const;

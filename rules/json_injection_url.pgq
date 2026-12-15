@@ -3,6 +3,7 @@ import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
 import type { PGCypher } from "@js-recon/taintwire";
 
 /**
@@ -17,9 +18,22 @@ WHERE a.idx = 1 AND mp.name IN ['replace', 'replaceAll'] AND c.id IN $path
 RETURN c.id AS id, 'position' AS kind, 'the raw page URL put into a JSON template' AS text, ${pga.loc("c")}`,
 };
 
+/**
+ * JSON.parse(v) whose result is dropped (a statement of its own) or only tested (if (JSON.parse(v)), c ? :, or an
+ * operand of && / || that is such a test): a validity check, no parsed field reaches the page.
+ */
+const parseOnlyTested: PGCypher = {
+    query: `MATCH (zc:CallExpression)-[za:SON {key: 'arguments'}]->(zk) WHERE zk.id = $sink AND za.idx = 0
+MATCH (zp)-[zs:SON]->(zc)
+WHERE (zp.type = 'ExpressionStatement' AND zs.key = 'expression')
+  OR (zp.type IN ['IfStatement', 'ConditionalExpression', 'WhileStatement'] AND zs.key = 'test')
+  OR (zp.type = 'LogicalExpression' AND EXISTS { MATCH (zq)-[zt:SON {key: 'test'}]->(zp) WHERE zq.type IN ['IfStatement', 'ConditionalExpression', 'WhileStatement'] })
+RETURN zc.id AS id, 'parse' AS kind, 'the parsed value is only tested or dropped' AS text, '${REASON.parseOnlyTested}' AS barrier, ${pga.loc("zc")}`,
+};
+
 /** URL-derived value parsed as JSON */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, parseOnlyTested],
     exclusions: [...exclusions, rawUrlIntoTemplate],
     from: [urlRead, windowName],
     mode: "deep",
@@ -39,7 +53,7 @@ export default {
     name: `Client-side JSON injection: URL or window.name value parsed as JSON`,
     severity: "low",
     message: `URL-derived value parsed as JSON`,
-    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into JSON.parse() or jQuery $.parseJSON(). Low severity on its own: it lets an attacker shape objects the page trusts (feature flags, configuration, nested keys for prototype pollution). Flows on to an HTML sink are reported by the DOM XSS rules.`,
+    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into JSON.parse() or jQuery $.parseJSON(). Low severity on its own: it lets an attacker shape objects the page trusts (feature flags, configuration, nested keys for prototype pollution). Flows on to an HTML sink are reported by the DOM XSS rules. A parse whose result is dropped or only tested (a validity check) is reported as suppressed.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],
