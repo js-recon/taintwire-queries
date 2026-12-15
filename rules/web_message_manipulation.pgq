@@ -7,12 +7,24 @@ import { messageConfinements } from "../lib/confinements.pgq";
 import { REASON, SINK } from "../lib/barriers.pgq";
 
 // Message data that carries nothing an attacker picks for the receiver (annotated, reported as suppressed).
-/** The page URL itself (location.href, document.URL) as the value of a url/href/page/location field of the message. */
+/**
+ * The page URL as the value of a url/href/page/location field, when the fragment (where an OAuth implicit flow puts its
+ * token) can't leak: the message goes to a fixed http(s) origin, not "*". location.href posted to "*" stays reported.
+ */
 const pageUrlField: PGCypher = {
     query: `MATCH (op:ObjectProperty)-[:SON {key: 'value'}]->(zk:MemberExpression)-[:SON {key: 'property'}]->(zp:Identifier), (op)-[:SON {key: 'key'}]->(kk), (zk)-[:SON {key: 'object'}]->(zo)
 WHERE zk.id = $sink AND zk.id = $source AND ((zp.name = 'href' AND ${pga.named("zo", "location", "zl")}) OR (zp.name = 'URL' AND ${pga.named("zo", "document", "zl")}))
   AND lower(coalesce(kk.name, kk.value)) =~ '.*(url|href|page|location).*'
-RETURN zk.id AS id, 'page-url' AS kind, 'the page URL as a url field' AS text, '${REASON.pageUrl}' AS barrier, ${pga.loc("zk")}`,
+MATCH (c:CallExpression)-[a0:SON {key: 'arguments'}]->(:ObjectExpression)-[:SON {key: 'properties'}]->(op), (c)-[a1:SON {key: 'arguments'}]->(tg:StringLiteral)
+WHERE a0.idx = 0 AND a1.idx = 1 AND tg.value =~ 'https?://[^*]+'
+RETURN zk.id AS id, 'page-url' AS kind, 'the page URL posted to a fixed origin' AS text, '${REASON.pageUrl}' AS barrier, ${pga.loc("zk")}`,
+};
+/** The page URL with its fragment cut off, location.href.split("#")[0], as the value of a url/href/page/location field. */
+const pageUrlNoHash: PGCypher = {
+    query: `MATCH (op:ObjectProperty)-[:SON {key: 'value'}]->(zk:MemberExpression)-[:SON {key: 'object'}]->(zc:CallExpression)-[za:SON {key: 'arguments'}]->(zh:StringLiteral), (op)-[:SON {key: 'key'}]->(kk),
+  (zk)-[:SON {key: 'property'}]->(zi:NumericLiteral), (zc)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'property'}]->(zs:Identifier)
+WHERE zk.id = $sink AND zi.value = 0 AND za.idx = 0 AND zh.value = '#' AND zs.name = 'split' AND lower(coalesce(kk.name, kk.value)) =~ '.*(url|href|page|location).*'
+RETURN zk.id AS id, 'page-url' AS kind, 'the page URL without its fragment' AS text, '${REASON.pageUrlNoHash}' AS barrier, ${pga.loc("zk")}`,
 };
 /** A frame posts its own window.name to window.parent: the parent named the frame, so it gets back its own value. */
 const nameToParent: PGCypher = {
@@ -26,7 +38,7 @@ RETURN zk.id AS id, 'frame-name' AS kind, 'window.name posted to window.parent' 
 
 /** URL-derived value sent with postMessage */
 export const sink: PGSelector = {
-    interceptors: [...interceptors, pageUrlField, nameToParent],
+    interceptors: [...interceptors, pageUrlField, pageUrlNoHash, nameToParent],
     exclusions,
     confinements: messageConfinements(SINK),
     from: [urlRead, windowName],
