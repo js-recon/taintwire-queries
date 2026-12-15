@@ -405,6 +405,53 @@ RETURN n.id AS id, 'base' AS kind, 'only the base of new URL() with a fixed name
     },
 ];
 
+// Flow nodes a value passes through on its way to a callback parameter: names, ternaries, sequences.
+const PASS = ["Identifier", "ConditionalExpression", "SequenceExpression", "LogicalExpression", "AssignmentExpression", "VariableDeclarator"];
+/**
+ * setAttribute(name, v) whose computed name is "".concat(e.<prop>) or e.<prop>, where every value that reaches e is
+ * an array literal, or an IIFE whose body is only `var` declarations and one `return [...]`, and every object in it
+ * has <prop> = a join with a fixed part holding "-": "".concat(prefix, "-category-id"), prefix + "-id". No URL
+ * attribute name (href, src, action, formaction, srcdoc) has a "-" (http-equiv does, but only does anything on <meta>).
+ * The values are found by single FLOWS_TO hops (at most 4, through PASS nodes only), the callee is checked in an
+ * EXISTS and rare node types by .type on anchored nodes: a variable-length FLOWS_TO walk into a callback parameter or a
+ * callee pattern in the MATCH cost minutes per sink on a large bundle, and a label missing from a graph fails the query.
+ * shortcut: a value more than 4 hops back or an arrow IIFE is not seen, and the row is not returned.
+ */
+export const attributeConfinements = (kinds: Kind[]): PGCypher[] =>
+    [
+        `MATCH (nm)-[:SON {key: 'arguments'}]->(km:MemberExpression)-[:SON {key: 'property'}]->(kp:Identifier), (km)-[:SON {key: 'object'}]->(ke:Identifier)
+WHERE km.props CONTAINS '"computed":false' AND ${concatCall("nm")}`,
+        `MATCH (nm)-[:SON {key: 'property'}]->(kp:Identifier), (nm)-[:SON {key: 'object'}]->(ke:Identifier)
+WHERE nm.type = 'MemberExpression' AND nm.props CONTAINS '"computed":false'`,
+    ].map((name) => ({
+        query: `MATCH (k) WHERE k.id = $sink
+MATCH (c)-[a1:SON {key: 'arguments'}]->(k), (c)-[a0:SON {key: 'arguments'}]->(nm)
+WHERE c.type = 'CallExpression' AND a1.idx = 1 AND a0.idx = 0
+  AND EXISTS { MATCH (c)-[:SON {key: 'callee'}]->(zm)-[:SON {key: 'property'}]->(zp) WHERE zp.name = 'setAttribute' }
+${name}
+WITH c, ke, kp.name AS prop
+MATCH (f1)-[:FLOWS_TO]->(ke)
+OPTIONAL MATCH (f2)-[:FLOWS_TO]->(f1) WHERE ${oneOf("f1.type", PASS)}
+OPTIONAL MATCH (f3)-[:FLOWS_TO]->(f2) WHERE ${oneOf("f2.type", PASS)}
+OPTIONAL MATCH (f4)-[:FLOWS_TO]->(f3) WHERE ${oneOf("f3.type", PASS)}
+WITH c, prop, coalesce(f4.id, f3.id, f2.id, f1.id) AS vid
+MATCH (v) WHERE v.id = vid
+OPTIONAL MATCH (v)-[:SON {key: 'callee'}]->(fn)-[:SON {key: 'body'}]->(blk)-[:SON {key: 'body'}]->(rs)-[:SON {key: 'argument'}]->(ra)
+  WHERE v.type = 'CallExpression' AND fn.type = 'FunctionExpression' AND rs.type = 'ReturnStatement' AND ra.type = 'ArrayExpression'
+    AND NOT EXISTS { MATCH (blk)-[:SON {key: 'body'}]->(zs) WHERE zs.id <> rs.id AND zs.type <> 'VariableDeclaration' }
+// the array is the leaf itself or the one the IIFE returns (a CASE on v.type after the OPTIONAL MATCH gave NULL in Ladybug)
+WITH c, prop, vid, coalesce(ra.id, vid) AS aid
+OPTIONAL MATCH (a) WHERE a.id = aid AND a.type = 'ArrayExpression'
+OPTIONAL MATCH (a)-[:SON {key: 'elements'}]->(el)
+OPTIONAL MATCH (el)-[:SON {key: 'properties'}]->(pp)-[:SON {key: 'key'}]->(pk) WHERE pk.name = prop
+OPTIONAL MATCH (pp)-[:SON {key: 'value'}]->(pv)-[:SON {key: 'arguments'}]->(lc) WHERE lc.type = 'StringLiteral' AND lc.value CONTAINS '-' AND ${concatCall("pv")}
+OPTIONAL MATCH (pp)-[:SON {key: 'value'}]->(pb)-[:SON]->(lb) WHERE pb.type = 'BinaryExpression' AND pb.operator = '+' AND lb.type = 'StringLiteral' AND lb.value CONTAINS '-'
+WITH c, vid, a.id AS arr, el.id AS eid, count(DISTINCT lc.id) AS dc, count(DISTINCT lb.id) AS db
+WITH c, count(vid) AS n, sum(CASE WHEN arr IS NOT NULL AND eid IS NOT NULL AND dc + db > 0 THEN 0 ELSE 1 END) AS bad
+WHERE n > 0 AND bad = 0
+RETURN c.id AS id, 'attribute' AS kind, 'setAttribute name always holds a fixed "-": no URL attribute' AS text${literalBarrier("attribute", kinds)}, ${pga.loc("c")}`,
+    }));
+
 // Each list takes the kinds that are a barrier for the rule (lib/barriers.pgq): the same kinds are reported either
 // way, and only those get a `barrier` reason.
 /** URL sinks (navigation, links, requests, history): where in the URL the value lands, and sinks that confine it. */
