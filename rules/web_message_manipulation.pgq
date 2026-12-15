@@ -1,14 +1,32 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { messageConfinements } from "../lib/confinements.pgq";
-import { SINK } from "../lib/barriers.pgq";
+import { REASON, SINK } from "../lib/barriers.pgq";
+
+// Message data that carries nothing an attacker picks for the receiver (annotated, reported as suppressed).
+/** The page URL itself (location.href, document.URL) as the value of a url/href/page/location field of the message. */
+const pageUrlField: PGCypher = {
+    query: `MATCH (op:ObjectProperty)-[:SON {key: 'value'}]->(zk:MemberExpression)-[:SON {key: 'property'}]->(zp:Identifier), (op)-[:SON {key: 'key'}]->(kk), (zk)-[:SON {key: 'object'}]->(zo)
+WHERE zk.id = $sink AND zk.id = $source AND ((zp.name = 'href' AND ${pga.named("zo", "location", "zl")}) OR (zp.name = 'URL' AND ${pga.named("zo", "document", "zl")}))
+  AND lower(coalesce(kk.name, kk.value)) =~ '.*(url|href|page|location).*'
+RETURN zk.id AS id, 'page-url' AS kind, 'the page URL as a url field' AS text, '${REASON.pageUrl}' AS barrier, ${pga.loc("zk")}`,
+};
+/** A frame posts its own window.name to window.parent: the parent named the frame, so it gets back its own value. */
+const nameToParent: PGCypher = {
+    query: `MATCH (zk:MemberExpression)-[:SON {key: 'property'}]->(zp:Identifier), (zk)-[:SON {key: 'object'}]->(zw:Identifier)
+WHERE zk.id = $sink AND zk.id = $source AND zp.name = 'name' AND zw.name = 'window'
+MATCH (c:CallExpression)-[a:SON {key: 'arguments'}]->(:ObjectExpression)-[:SON {key: 'properties'}]->(:ObjectProperty)-[:SON {key: 'value'}]->(zk),
+  (c)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'object'}]->(t)
+WHERE a.idx = 0 AND ${pga.named("t", "parent", "tp")}
+RETURN zk.id AS id, 'frame-name' AS kind, 'window.name posted to window.parent' AS text, '${REASON.frameName}' AS barrier, ${pga.loc("zk")}`,
+};
 
 /** URL-derived value sent with postMessage */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, pageUrlField, nameToParent],
     exclusions,
     confinements: messageConfinements(SINK),
     from: [urlRead, windowName],
