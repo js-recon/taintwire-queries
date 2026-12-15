@@ -107,4 +107,7 @@ export const REASON = {
     detached: "the element belongs to a separate document made by createHTMLDocument, so its href navigates nothing",
     request: "fixed vendor or static-file request URL: the response comes from a vendor host, a static file or an oEmbed endpoint, and no URL, window.name or message value reaches its URL",
     recaptcha: "vendor reCAPTCHA VM: the sink is in the reCAPTCHA client, whose obfuscated dispatch runs over its own tables",
+    gate: "hygiene only: a client-side password gate stores the password it compares the input with, which the bundle already holds",
+    console: "hygiene only: logged to the local browser console, nothing is sent or stored",
+    loginToken: "hygiene only: the stored value is a token field of the response, not the password",
 } as const;
