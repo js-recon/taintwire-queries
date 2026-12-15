@@ -18,7 +18,7 @@
 //             loaded from, through a module export getter)
 //   css       el.innerHTML = v on a <style> element: raw text, CSS only, never parsed as HTML
 //   image     el.src = v on new Image() or an <img> this code makes: it only loads an image
-//   header    a request header with a fixed name; a barrier only for a language/locale name
+//   header    a request header with a fixed name; a barrier only for a language/locale or analytics/referrer name
 //   base      the value is only the base of new URL(u, base), with u a name fixed in the code: the result keeps
 //             the base's origin and u's file name, so the page URL picks at most a directory
 //
@@ -32,7 +32,7 @@
 // character). A tainted part is one that holds a $flow node, so a prefix part tainted by the same source ends the prefix.
 import type { PGCypher } from "@js-recon/taintwire";
 import { pga } from "./pga.pgq";
-import { type Kind, RESOURCE, WHY, kindBarrier, resourceSink } from "./barriers.pgq";
+import { type Kind, REASON, RESOURCE, WHY, kindBarrier, resourceSink } from "./barriers.pgq";
 
 /** `, <expr> AS barrier`, or nothing when the expression is NULL (the row is an annotation only). */
 const barrier = (expr: string) => (expr === "NULL" ? "" : `, ${expr} AS barrier`);
@@ -347,9 +347,11 @@ export const imageConfinements = (kinds: Kind[]): PGCypher[] => [elementWrite(["
 
 // A language or locale header name: lang, x-language, accept-language, content-language, x-user-locale.
 const LOCALE_HEADER = "([a-z0-9]+[-_])*(lang|language|locale)";
+// An analytics or referrer header name: x-page-analytics, x-referrer, x-telemetry-id.
+const ANALYTICS_HEADER = "([a-z0-9]+[-_])*(analytics|referr?er|telemetry)([-_][a-z0-9]+)*";
 /**
  * A request header whose name is fixed, with the value tainted: setRequestHeader/headers.set/append("Name", v),
- * { Name: v } in a headers object or new Headers(), x.headers.Name = v. Only a language/locale name is a barrier:
+ * { Name: v } in a headers object or new Headers(), x.headers.Name = v. Only a language/locale or analytics/referrer name is a barrier:
  * another fixed name may still be a token or a method override.
  */
 export const headerConfinements = (kinds: Kind[]): PGCypher[] => [
@@ -364,7 +366,7 @@ OPTIONAL MATCH (as)-[:SON {key: 'right'}]->(k), (as)-[:SON {key: 'left'}]->(al)-
 WITH k, coalesce(cn.value, ok.name, ok.value, ap.name) AS name
 WHERE name IS NOT NULL
 RETURN k.id AS id, 'header' AS kind, 'fixed name "' + name + '", only its value' AS text${barrier(
-            kinds.includes("header") ? `CASE WHEN regexp_full_match(lower(name), '${LOCALE_HEADER}') THEN '${WHY.header}' ELSE NULL END` : "NULL"
+            kinds.includes("header") ? `CASE WHEN regexp_full_match(lower(name), '${LOCALE_HEADER}') THEN '${WHY.header}' WHEN regexp_full_match(lower(name), '${ANALYTICS_HEADER}') THEN '${REASON.analyticsHeader}' ELSE NULL END` : "NULL"
         )}, ${pga.loc("k")}`,
     },
 ];

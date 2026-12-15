@@ -113,4 +113,6 @@ export const REASON = {
     tracking: "the name says it is an analytics or tracking id that correlates visits, not a credential",
     pageUrl: "the page URL as a url field: the receiver learns the address of the page, which a frame also gets as its referrer",
     frameName: "the frame posts its own window.name to window.parent, which named the frame, so the parent gets back its own value",
+    settingKey: "the key names a tracking, attribution, debug, log-level or version setting, not a credential; a read of it into an HTML or script sink is reported by stored_dom_xss",
+    analyticsHeader: "the value goes into a fixed analytics or referrer request header, which the server only records, and fetch/XHR reject CR/LF in it",
 } as const;
