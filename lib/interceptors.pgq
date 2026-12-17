@@ -32,6 +32,14 @@ const holds = (n: string) => `${n}.file = k.file AND ${n}.startOffset <= k.start
 /** No function starts between g and the sink k: the guard and the sink run in the same call. */
 const sameFunction = (g: string) =>
     `NOT EXISTS { MATCH (zf) WHERE zf.type IN ${pga.functions} AND zf.startOffset > ${g}.startOffset AND ${holds("zf")} }`;
+/**
+ * k, the sink, and every node n that holds it (by offsets, so k itself too). The guard queries go on from n one step at
+ * a time, each new node's filter after the WITH that binds it: given the whole pattern, Ladybug matched the SON edges of
+ * every if, ternary or block in the graph first (5 to 20 s a finding on an 800 MB graph).
+ */
+const enclosing = (n: string) => `MATCH (k) WHERE k.id = $sink
+MATCH (${n}) WHERE ${holds(n)}
+WITH k, ${n}`;
 const tainted = (t: string) => `EXISTS { MATCH (${t})-[:SON*0..${TEST_DEPTH}]->(zt) WHERE zt.id IN $flow }`;
 // In the flow, or a member read of a value in it (d.type for d = JSON.parse(...)): $flow is the lenient reach,
 // which stops at the object.
@@ -59,9 +67,10 @@ const exits = pga.list(["ReturnStatement", "ThrowStatement", "BreakStatement", "
 
 /** if (t) sink / t ? sink : x, and their else branches (tainted t, else message-auth or gate). */
 const branch: PGCypher = {
-    query: `MATCH (k) WHERE k.id = $sink
+    query: `${enclosing("br")}
 MATCH (g)-[b:SON]->(br)
-WHERE g.type IN ['IfStatement', 'ConditionalExpression'] AND b.key IN ['consequent', 'alternate'] AND ${holds("br")} AND ${sameFunction("g")}
+WITH k, g, b
+WHERE g.type IN ['IfStatement', 'ConditionalExpression'] AND b.key IN ['consequent', 'alternate'] AND ${sameFunction("g")}
 MATCH (g)${pga.test}(t)
 ${guardRow("CASE g.type WHEN 'IfStatement' THEN 'if' ELSE 'ternary' END", "CASE b.key WHEN 'consequent' THEN 'must be true' ELSE 'must be false' END")}`,
 };
@@ -75,31 +84,41 @@ ${row("t", "'ternary'", "CASE b.key WHEN 'consequent' THEN 'must be true' ELSE '
 
 /** t && sink, t || sink. */
 const logical: PGCypher = {
-    query: `MATCH (k) WHERE k.id = $sink
+    query: `${enclosing("br")}
 MATCH (g)-[:SON {key: 'right'}]->(br)
-WHERE g.type = 'LogicalExpression' AND g.operator IN ['&&', '||'] AND ${holds("br")} AND ${sameFunction("g")}
+WITH k, g
+WHERE g.type = 'LogicalExpression' AND g.operator IN ['&&', '||'] AND ${sameFunction("g")}
 MATCH (g)${pga.left}(t)
 ${guardRow("'and-or'", "CASE g.operator WHEN '&&' THEN 'must be true' ELSE 'must be false' END")}`,
 };
 
 /** if (t) return; ... sink: an earlier statement of an enclosing block leaves when t holds. */
 const earlyExit: PGCypher = {
-    query: `MATCH (k) WHERE k.id = $sink
-MATCH (blk)-[b:SON {key: 'body'}]->(st), (blk)-[a:SON {key: 'body'}]->(g)
-WHERE blk.type IN ['BlockStatement', 'Program'] AND g.type = 'IfStatement' AND a.idx < b.idx AND ${holds("st")} AND ${sameFunction("blk")}
-  AND NOT EXISTS { MATCH (g)-[:SON {key: 'alternate'}]->() }
-MATCH (g)-[:SON {key: 'consequent'}]->(c), (g)${pga.test}(t)
+    query: `${enclosing("st")}
+MATCH (blk)-[b:SON {key: 'body'}]->(st)
+WITH k, blk, b
+WHERE blk.type IN ['BlockStatement', 'Program'] AND ${sameFunction("blk")}
+MATCH (blk)-[a:SON {key: 'body'}]->(g)
+WITH g, a, b
+WHERE g.type = 'IfStatement' AND a.idx < b.idx AND NOT EXISTS { MATCH (g)-[:SON {key: 'alternate'}]->() }
+MATCH (g)-[:SON {key: 'consequent'}]->(c)
+WITH g, c
 WHERE (c.type IN ${exits} OR EXISTS { MATCH (c)-[zb:SON {key: 'body'}]->(zx) WHERE zx.type IN ${exits} })
+MATCH (g)${pga.test}(t)
 ${guardRow("'early-exit'", "'must be false'")}`,
 };
 
 /** switch (t) { case v: ... sink }: t must equal v, or under default match no case. */
 // shortcut: the case the sink sits in only, not the cases that fall through into it; add those if one shows up.
 const switchCase: PGCypher = {
-    query: `MATCH (k) WHERE k.id = $sink
-MATCH (sw)-[:SON {key: 'cases'}]->(sc)-[:SON {key: 'consequent'}]->(br)
-WHERE sw.type = 'SwitchStatement' AND ${holds("br")} AND ${sameFunction("sw")}
+    query: `${enclosing("br")}
+MATCH (sc)-[:SON {key: 'consequent'}]->(br)
+WITH k, sc
+MATCH (sw)-[:SON {key: 'cases'}]->(sc)
+WITH k, sw, sc
+WHERE sw.type = 'SwitchStatement' AND ${sameFunction("sw")}
 MATCH (sw)-[:SON {key: 'discriminant'}]->(t)
+WITH sc, t
 WHERE ${tainted("t")}
 OPTIONAL MATCH (sc)${pga.test}(v)
 ${row("t", "'switch'", `CASE WHEN v IS NULL THEN 'must match no case' ELSE 'must equal ' + ${"CASE WHEN v.type = 'StringLiteral' THEN '\"' + v.value + '\"' ELSE coalesce(v.name, v.value, 'a ' + v.type) END"} END`)}`,
@@ -133,16 +152,28 @@ ${row("l", "'string'", `CASE WHEN l.endOffset <= first THEN 'after ' ELSE 'befor
 // A node inside a guard test the queries above found.
 // By offsets, like the guards: a labelled SON*0..30 walk from the guard test made Ladybug start at every node of the
 // label (60s+ a query on a 196 MB graph, even with $found empty).
+// With a type, the node is labelled and the rest of the query starts from it (WITH). The checks below go on one step at
+// a time: each MATCH is one path from one bound node, and a new node's filter comes after the WITH that binds it. Given
+// the whole pattern, a step from two bound nodes, or a filter on a new node (p.name IN [...]), Ladybug expanded it from
+// every such node in the graph first (3 min a query on an 800 MB graph, also with $found empty).
 const inGuard = (n: string, type = "") => `(zg) WHERE zg.id IN $found
-MATCH (${n}) WHERE ${n}.file = zg.file AND ${n}.startOffset >= zg.startOffset AND ${n}.endOffset <= zg.endOffset${type && ` AND ${n}.type = '${type}'`}`;
+MATCH (${n}${type && `:${type}`}) WHERE ${n}.file = zg.file AND ${n}.startOffset >= zg.startOffset AND ${n}.endOffset <= zg.endOffset${type && `\nWITH DISTINCT ${n}`}`;
 const str = (n: string) => `CASE WHEN ${n}.type = 'StringLiteral' THEN '"' + ${n}.value + '"' ELSE coalesce(${n}.name, ${n}.value, 'a ' + ${n}.type) END`;
 const call = `(c)${pga.callee}(cm:MemberExpression)${pga.property}(p:Identifier)`;
 
 /** x.indexOf(s) compared with -1 or 0: contains / does not contain. */
 const indexOf: PGCypher = {
     query: `MATCH ${inGuard("a", "BinaryExpression")}
-MATCH (a)${pga.left}(c:CallExpression)${pga.callee}(m:MemberExpression)${pga.property}(p:Identifier), (m)${pga.object}(o), (c)${pga.arguments("ai")}(s), (a)${pga.right}(r)
-WHERE p.name IN ['indexOf', 'lastIndexOf'] AND ai.idx = 0 AND ${inFlow("o")}
+MATCH (a)${pga.left}(c:CallExpression)${pga.callee}(m:MemberExpression)${pga.property}(p:Identifier)
+WITH a, c, m, p
+WHERE p.name IN ['indexOf', 'lastIndexOf']
+MATCH (m)${pga.object}(o)
+WITH a, c, o
+WHERE ${inFlow("o")}
+MATCH (c)${pga.arguments("ai")}(s)
+WHERE ai.idx = 0
+WITH a, s
+MATCH (a)${pga.right}(r)
 OPTIONAL MATCH (r)${pga.argument}(ra:NumericLiteral)
 WITH a, s, CASE WHEN r.type = 'UnaryExpression' AND r.operator = '-' THEN '-' + ra.value ELSE r.value END AS n
 WITH a, s, a.operator + ' ' + n AS cmp
@@ -153,8 +184,14 @@ ${row("a", "'check'", `CASE WHEN cmp IN ['=== -1', '== -1', '< 0'] THEN 'does no
 /** x.includes(s), x.startsWith(s), x.endsWith(s). */
 const stringMethod: PGCypher = {
     query: `MATCH ${inGuard("c", "CallExpression")}
-MATCH ${call}, (cm)${pga.object}(o), (c)${pga.arguments("ai")}(s)
-WHERE p.name IN ['includes', 'startsWith', 'endsWith'] AND ai.idx = 0 AND ${inFlow("o")}
+MATCH ${call}
+WITH c, cm, p
+WHERE p.name IN ['includes', 'startsWith', 'endsWith']
+MATCH (cm)${pga.object}(o)
+WITH c, p, o
+WHERE ${inFlow("o")}
+MATCH (c)${pga.arguments("ai")}(s)
+WHERE ai.idx = 0
 ${row("c", "'check'", `CASE p.name WHEN 'includes' THEN 'contains ' WHEN 'startsWith' THEN 'starts with ' ELSE 'ends with ' END + ${str("s")}`)}`,
 };
 
@@ -166,41 +203,70 @@ const regex = (r: string) => `replace(regexp_extract(${r}.props, '"raw":"(.*?)"'
 /** /re/.test(x). */
 const regexTest: PGCypher = {
     query: `MATCH ${inGuard("c", "CallExpression")}
-MATCH ${call}, (cm)${pga.object}(re:RegExpLiteral), (c)${pga.arguments("ai")}(o)
-WHERE p.name = 'test' AND ai.idx = 0 AND ${inFlow("o")}
+MATCH ${call}
+WITH c, cm, p
+WHERE p.name = 'test'
+MATCH (cm)${pga.object}(re:RegExpLiteral)
+WITH c, re
+MATCH (c)${pga.arguments("ai")}(o)
+WHERE ai.idx = 0
+WITH c, re, o
+WHERE ${inFlow("o")}
 ${row("c", "'check'", `'matches ' + ${regex("re")}`)}`,
 };
 
 /** x.match(/re/), x.search(/re/). */
 const regexMatch: PGCypher = {
     query: `MATCH ${inGuard("c", "CallExpression")}
-MATCH ${call}, (cm)${pga.object}(o), (c)${pga.arguments("ai")}(re:RegExpLiteral)
-WHERE p.name IN ['match', 'search'] AND ai.idx = 0 AND ${inFlow("o")}
+MATCH ${call}
+WITH c, cm, p
+WHERE p.name IN ['match', 'search']
+MATCH (cm)${pga.object}(o)
+WITH c, o
+WHERE ${inFlow("o")}
+MATCH (c)${pga.arguments("ai")}(re:RegExpLiteral)
+WHERE ai.idx = 0
 ${row("c", "'check'", `'matches ' + ${regex("re")}`)}`,
 };
 
 /** x === v, x !== v (either side), with a literal v. */
 const equality: PGCypher = {
     query: `MATCH ${inGuard("a", "BinaryExpression")}
-MATCH (a)-[x:SON]->(o), (a)-[y:SON]->(l)
-WHERE a.operator IN ['===', '==', '!==', '!='] AND x.key <> y.key AND x.key IN ['left', 'right'] AND y.key IN ['left', 'right']
-  AND ${inFlow("o")} AND o.type IN ['Identifier', 'MemberExpression'] AND l.type IN ${pga.literals}
+WHERE a.operator IN ['===', '==', '!==', '!=']
+MATCH (a)-[x:SON]->(o)
+WHERE x.key IN ['left', 'right']
+WITH a, x, o
+WHERE ${inFlow("o")} AND o.type IN ['Identifier', 'MemberExpression']
+MATCH (a)-[y:SON]->(l)
+WHERE y.key IN ['left', 'right'] AND x.key <> y.key
+WITH a, l
+WHERE l.type IN ${pga.literals}
 ${row("a", "'check'", `CASE WHEN a.operator IN ['===', '=='] THEN 'equals ' ELSE 'does not equal ' END + ${str("l")}`)}`,
 };
 
 /** typeof x === 't'. */
 const typeOf: PGCypher = {
     query: `MATCH ${inGuard("a", "BinaryExpression")}
-MATCH (a)-[x:SON]->(u:UnaryExpression)${pga.argument}(o), (a)-[y:SON]->(l:StringLiteral)
-WHERE a.operator IN ['===', '==', '!==', '!='] AND u.operator = 'typeof' AND x.key <> y.key AND ${inFlow("o")}
+WHERE a.operator IN ['===', '==', '!==', '!=']
+MATCH (a)-[x:SON]->(u:UnaryExpression)${pga.argument}(o)
+WITH a, x, u, o
+WHERE u.operator = 'typeof' AND ${inFlow("o")}
+MATCH (a)-[y:SON]->(l:StringLiteral)
+WHERE x.key <> y.key
 ${row("a", "'check'", `CASE WHEN a.operator IN ['===', '=='] THEN 'is of type ' ELSE 'is not of type ' END + l.value`)}`,
 };
 
 /** x.length compared with a number. */
 const length: PGCypher = {
     query: `MATCH ${inGuard("a", "BinaryExpression")}
-MATCH (a)${pga.left}(m:MemberExpression)${pga.property}(p:Identifier), (m)${pga.object}(o), (a)${pga.right}(n:NumericLiteral)
-WHERE p.name = 'length' AND ${inFlow("o")} AND a.operator IN ['>', '>=', '<', '<=', '===', '==', '!==', '!=']
+WHERE a.operator IN ['>', '>=', '<', '<=', '===', '==', '!==', '!=']
+MATCH (a)${pga.left}(m:MemberExpression)${pga.property}(p:Identifier)
+WITH a, m, p
+WHERE p.name = 'length'
+MATCH (m)${pga.object}(o)
+WITH a, o
+WHERE ${inFlow("o")}
+MATCH (a)${pga.right}(n:NumericLiteral)
 ${row("a", "'check'", `'length ' + a.operator + ' ' + n.value`)}`,
 };
 
@@ -313,25 +379,41 @@ const fixedCapture = (b: boolean): PGCypher => ({
     ),
 });
 
-// check(x) || (x = "default"): the assignment a to x (al), the || node lg and its test tst.
-const reset = `(al:Identifier)<-[:SON {key: 'left'}]-(a:AssignmentExpression)-[:SON {key: 'right'}]->(v), (lg:LogicalExpression)-[:SON {key: 'right'}]->(a), (lg)-[:SON {key: 'left'}]->(tst)`;
-const isReset = `a.operator = '=' AND v.type IN ${pga.literals} AND lg.operator = '||'`;
+// check(x) || (x = "default"): the assignment a to x (al), the || node lg and its test tst. `reset` ends the path to a;
+// `resetSteps` (with `where` on x and a) goes on from a.
+const reset = `(al:Identifier)<-[:SON {key: 'left'}]-(a:AssignmentExpression)`;
+const resetSteps = (keep: string, where: string) => `WITH ${keep}al, a
+WHERE a.operator = '='${where}
+MATCH (a)-[:SON {key: 'right'}]->(v)
+WITH al, a, v
+WHERE v.type IN ${pga.literals}
+MATCH (a)<-[:SON {key: 'right'}]-(lg:LogicalExpression)
+WITH al, v, lg
+WHERE lg.operator = '||'
+MATCH (lg)-[:SON {key: 'left'}]->(tst)`;
 const resetText = `'allowlisted, else ' + ${str("v")}`;
 // NULL AS barrier when UNIONed with the strict rows, which have the column
-const resetRow = (b: boolean) => `MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
+const resetRow = (b: boolean) => `WITH DISTINCT al, lg, v, tst
+MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
 WITH DISTINCT lg, v
 ${row("lg", "'sanitizer'", resetText, when(b, "cast(NULL, 'STRING')"))}`;
 // The check is a strict test of x: `x in table`, x === / == a value, or a membership call with x as an argument
 // (hasOwnProperty, Object.hasOwn, set.has, list.includes). Not x.includes("a"), where x is the receiver.
 const MEMBERSHIP = pga.list(["hasOwnProperty", "hasOwn", "has", "includes"]);
 const strictResetRows = [
-    `MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
+    `WITH DISTINCT al, lg, v, tst
+MATCH (zc:Identifier) WHERE ${inside("zc", "tst")} AND zc.name = al.name
   AND tst.type = 'BinaryExpression' AND tst.operator IN ['in', '===', '==']
 WITH DISTINCT lg, v
 ${row("lg", "'sanitizer'", resetText, `'${REASON.allowlist}'`)}`,
-    `MATCH (tst)-[:SON {key: 'callee'}]->(tf), (tst)-[:SON {key: 'arguments'}]->(targ), (zc:Identifier)
-WHERE tst.type = 'CallExpression' AND ${inside("zc", "targ")} AND zc.name = al.name
-  AND (tf.name IN ${MEMBERSHIP} OR EXISTS { MATCH (tf)-[:SON {key: 'property'}]->(tfp) WHERE tfp.name IN ${MEMBERSHIP} })
+    `WITH DISTINCT al, lg, v, tst
+WHERE tst.type = 'CallExpression'
+MATCH (tst)-[:SON {key: 'callee'}]->(tf)
+WITH al, lg, v, tst, tf
+WHERE tf.name IN ${MEMBERSHIP} OR EXISTS { MATCH (tf)-[:SON {key: 'property'}]->(tfp) WHERE tfp.name IN ${MEMBERSHIP} }
+MATCH (tst)-[:SON {key: 'arguments'}]->(targ)
+WITH DISTINCT al, lg, v, targ
+MATCH (zc:Identifier) WHERE ${inside("zc", "targ")} AND zc.name = al.name
 WITH DISTINCT lg, v
 ${row("lg", "'sanitizer'", resetText, `'${REASON.allowlist}'`)}`,
 ];
@@ -341,13 +423,22 @@ ${row("lg", "'sanitizer'", resetText, `'${REASON.allowlist}'`)}`,
  * function a $path call resolves to, on one of its parameters (the path widens over the call). A barrier only when
  * the check is strict (see strictResetRows); the generic row has none.
  */
+// From the $path node, one path per MATCH, filters after the WITH: planned as one pattern, Ladybug started from every
+// assignment in the graph (2 min a finding on an 800 MB graph).
 const allowlistReset = (b: boolean): PGCypher => {
     const bindings = [
-        `MATCH (x:Identifier)-[:REFERS_TO]->(d:Identifier)<-[:REFERS_TO]-${reset}
-WHERE x.id IN $path
-  AND ${isReset} AND a.file = x.file AND a.endOffset < x.startOffset`,
-        `MATCH (x:CallExpression)-[:CALLS]->(fn)-[:SON {key: 'params'}]->(d:Identifier)<-[:REFERS_TO]-${reset}
-WHERE x.id IN $path AND ${isReset}`,
+        `MATCH (x:Identifier) WHERE x.id IN $path
+WITH x
+MATCH (x)-[:REFERS_TO]->(d:Identifier)<-[:REFERS_TO]-${reset}
+${resetSteps("x, ", " AND a.file = x.file AND a.endOffset < x.startOffset")}`,
+        `MATCH (x:CallExpression) WHERE x.id IN $path
+WITH x
+MATCH (x)-[:CALLS]->(fn)
+WITH DISTINCT fn
+MATCH (fn)-[:SON {key: 'params'}]->(d:Identifier)
+WITH DISTINCT d
+MATCH (d)<-[:REFERS_TO]-${reset}
+${resetSteps("", "")}`,
     ];
     const rows = b ? [resetRow(b), ...strictResetRows] : [resetRow(b)];
     return { query: bindings.flatMap((m) => rows.map((r) => `${m}\n${r}`)).join("\nUNION\n") };
@@ -361,13 +452,44 @@ const URL_PARTS = pga.list(["href", "hostname", "host", "protocol", "port", "pat
  * href. A barrier when the element only goes into doc.head/doc.body.appendChild and is otherwise only read for its
  * URL parts (lib/sinks.pgq handles the same for an element of the page's own document, by dropping the sink).
  */
+// From the sink's assignment, one path per MATCH with each filter after the WITH: as one pattern Ladybug matched it over
+// the whole graph (about a minute per finding on an 800 MB graph).
 const detachedDocument = (b: boolean): PGCypher => ({
-    query: `MATCH (k) WHERE k.id = $sink
-MATCH (a)-[:SON {key: 'right'}]->(k), (a)-[:SON {key: 'left'}]->(l)-[:SON {key: 'property'}]->(lp), (l)-[:SON {key: 'object'}]->(o)-[:REFERS_TO]->(d)<-[:SON {key: 'id'}]-(dv)-[:SON {key: 'init'}]->(c)-[:SON {key: 'callee'}]->(cm)-[:SON {key: 'property'}]->(cp),
-  (c)-[:SON {key: 'arguments', idx: 0}]->(t), (cm)-[:SON {key: 'object'}]->(x)-[:REFERS_TO]->(xd)<-[:SON {key: 'id'}]-(xv)-[:SON {key: 'init'}]->(h)-[:SON {key: 'callee'}]->(hm)-[:SON {key: 'property'}]->(hp),
-  (hm)-[:SON {key: 'object'}]->(hi)-[:SON {key: 'property'}]->(hip)
-WHERE a.type = 'AssignmentExpression' AND lp.name = 'href' AND dv.type = 'VariableDeclarator' AND cp.name = 'createElement'
-  AND t.type = 'StringLiteral' AND lower(t.value) IN ['a', 'base'] AND xv.type = 'VariableDeclarator' AND hp.name = 'createHTMLDocument' AND hip.name = 'implementation'
+    query: `MATCH (a:AssignmentExpression)-[:SON {key: 'right'}]->(k) WHERE k.id = $sink
+WITH a
+MATCH (a)-[:SON {key: 'left'}]->(l)-[:SON {key: 'property'}]->(lp)
+WITH a, l, lp
+WHERE lp.name = 'href'
+MATCH (l)-[:SON {key: 'object'}]->(o)
+WITH a, o
+MATCH (o)-[:REFERS_TO]->(d)
+WITH a, d
+MATCH (d)<-[:SON {key: 'id'}]-(dv)
+WITH a, d, dv
+WHERE dv.type = 'VariableDeclarator'
+MATCH (dv)-[:SON {key: 'init'}]->(c)
+WITH a, d, dv, c
+MATCH (c)-[:SON {key: 'callee'}]->(cm)-[:SON {key: 'property'}]->(cp)
+WITH a, d, dv, c, cm, cp
+WHERE cp.name = 'createElement'
+MATCH (c)-[:SON {key: 'arguments', idx: 0}]->(t)
+WITH a, d, dv, cm, t
+WHERE t.type = 'StringLiteral' AND lower(t.value) IN ['a', 'base']
+MATCH (cm)-[:SON {key: 'object'}]->(x)
+WITH a, d, dv, x
+MATCH (x)-[:REFERS_TO]->(xd)
+WITH a, d, dv, xd
+MATCH (xd)<-[:SON {key: 'id'}]-(xv)
+WITH a, d, dv, xd, xv
+WHERE xv.type = 'VariableDeclarator'
+MATCH (xv)-[:SON {key: 'init'}]->(h)
+WITH a, d, dv, xd, xv, h
+MATCH (h)-[:SON {key: 'callee'}]->(hm)-[:SON {key: 'property'}]->(hp)
+WITH a, d, dv, xd, xv, hm, hp
+WHERE hp.name = 'createHTMLDocument'
+MATCH (hm)-[:SON {key: 'object'}]->(hi)-[:SON {key: 'property'}]->(hip)
+WITH a, d, dv, xd, xv, hip
+WHERE hip.name = 'implementation'
   AND NOT EXISTS { MATCH (zw)-[:WRITES]->(d) WHERE zw.id <> dv.id }
   AND NOT EXISTS { MATCH (zw)-[:WRITES]->(xd) WHERE zw.id <> xv.id }
   AND NOT EXISTS { MATCH (zr)-[:REFERS_TO]->(d)
