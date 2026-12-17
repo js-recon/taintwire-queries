@@ -119,9 +119,16 @@ const domSelection = (r: string) => `(EXISTS { MATCH (${r})-[:SON {key: 'callee'
 /** A response body: res.json()/res.text() and xhr.responseText/responseXML reads. */
 export const responseBody: PGSelector = {
     cypher: [
-        { query: `MATCH ${pga.methodCall()}, (cm)${pga.object}(receiver)
-WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (c)${pga.arguments()}() }
-  AND (p.name <> 'text' OR (
+        // One step at a time from the method names, each filter after the WITH: as one pattern, Ladybug matched every
+        // method call in the graph first.
+        { query: `MATCH (p:Identifier) WHERE p.name IN ['json', 'text']
+WITH p
+MATCH (c:CallExpression)${pga.callee}(cm:MemberExpression)${pga.property}(p)
+WITH c, cm, p
+WHERE NOT EXISTS { MATCH (c)${pga.arguments()}() }
+MATCH (cm)${pga.object}(receiver)
+WITH c, p, receiver
+WHERE (p.name <> 'text' OR (
     NOT EXISTS { MATCH (receiver)${pga.callee}(jqName:Identifier)
       WHERE receiver.type = 'CallExpression' AND ${jqueryFactory("jqName")} }
     AND NOT EXISTS { MATCH ${jqueryBinding("receiver")} WHERE ${stableJqueryBinding} }

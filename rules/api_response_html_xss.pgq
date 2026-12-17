@@ -7,11 +7,42 @@ import { exclusions } from "../lib/env.pgq";
 import { REASON } from "../lib/barriers.pgq";
 import { pga } from "../lib/pga.pgq";
 
-// The request a response belongs to, and its URL u. Joined nodes are label-free where the type may be missing from
-// the graph (a label missing from the graph fails the query).
-const FETCH = `(f)-[:SON {key: 'callee'}]->(ff), (f)-[fa:SON {key: 'arguments'}]->(u)
-WHERE f.type = 'CallExpression' AND fa.idx = 0
-  AND (ff.name = 'fetch' OR EXISTS { MATCH (ff)-[:SON {key: 'property'}]->(ffp), (ff)-[:SON {key: 'object'}]->(ffo) WHERE ffp.name = 'fetch' AND ffo.name IN ['window', 'globalThis', 'self'] })`;
+// The response reads below go one step at a time, each MATCH one path from one bound node and a new node's filter after
+// the WITH that binds it: as whole patterns, Ladybug matched them over the whole graph (20+ min a query on a large bundle).
+// Joined nodes are label-free where the type may be missing from the graph (a label missing from the graph fails the query).
+/** res.json() / res.text() calls n (method name p) with no argument, and the receiver r. */
+const JSON_TEXT = `MATCH (p:Identifier) WHERE p.name IN ['json', 'text']
+WITH p
+MATCH (n:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(p)
+WITH n, cm, p
+WHERE NOT EXISTS { MATCH (n)${pga.arguments()}() }
+MATCH (cm)${pga.object}(r)
+WITH n, p, r`;
+/** xhr.responseText / xhr.responseXML reads n (property p). */
+const XHR_READ = `MATCH (p:Identifier) WHERE p.name IN ['responseText', 'responseXML']
+WITH p
+MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p)
+WITH n, p`;
+/** From the binding d of the request object: d.open(method, u), and `where` holds on u. */
+const openCall = (where: string) => `MATCH (d)<-[:REFERS_TO]-(:Identifier)<-[:SON {key: 'object'}]-(cm:MemberExpression)<-[:SON {key: 'callee'}]-(c:CallExpression)
+WITH n, p, cm, c
+MATCH (cm)-[:SON {key: 'property'}]->(cp:Identifier)
+WITH n, p, c, cp
+WHERE cp.name = 'open'
+MATCH (c)-[ca:SON {key: 'arguments'}]->(u)
+WHERE ca.idx = 1
+WITH n, p, u
+WHERE ${where}`;
+/** f is the request: fetch(u) or window/globalThis/self.fetch(u), and `where` holds on its URL u. */
+const fetchOf = (where: string) => `WITH n, p, f
+WHERE f.type = 'CallExpression'
+MATCH (f)-[:SON {key: 'callee'}]->(ff)
+WITH n, p, f, ff
+WHERE ff.name = 'fetch' OR EXISTS { MATCH (ff)-[:SON {key: 'property'}]->(ffp), (ff)-[:SON {key: 'object'}]->(ffo) WHERE ffp.name = 'fetch' AND ffo.name IN ['window', 'globalThis', 'self'] }
+MATCH (f)-[fa:SON {key: 'arguments'}]->(u)
+WHERE fa.idx = 0
+WITH n, p, u
+WHERE ${where}`;
 // The callback names of a request helper's options object: helper({ url, onload(xhr) {...} }).
 const CALLBACKS = pga.list(["onload", "success", "complete", "callback", "done", "load", "onreadystatechange"]);
 /**
@@ -22,55 +53,78 @@ const CALLBACKS = pga.list(["onload", "success", "complete", "callback", "done",
  * bound to it, or the first parameter of a `fetch(u).then(...)` callback. `where` filters on u.
  */
 const linked = (where: string): PGCypher[] => [
-    { query: `MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p:Identifier), (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(d),
-  (c:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(cp:Identifier), (cm)-[:SON {key: 'object'}]->(co:Identifier)-[:REFERS_TO]->(d),
-  (c)-[ca:SON {key: 'arguments'}]->(u)
-WHERE p.name IN ['responseText', 'responseXML'] AND cp.name = 'open' AND ca.idx = 1 AND (${where})
-  AND NOT EXISTS { MATCH (asg)-[s:SON]->(n) WHERE s.key = 'left' AND asg.type = 'AssignmentExpression' }
+    { query: [
+        `WHERE NOT EXISTS { MATCH (asg)-[s:SON]->(n) WHERE s.key = 'left' AND asg.type = 'AssignmentExpression' }
+MATCH (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(d)
+WITH n, p, d`,
+        ...["MATCH (k:CallExpression)-[:CALLS]->(fn)", "MATCH (k:CallExpression)-[:SON {key: 'callee'}]->(fn)"].map(
+            (callsFn) => `MATCH (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[pi:SON {key: 'params'}]-(fn)
+WITH n, p, pi, fn
+${callsFn}
+WITH n, p, pi, k
+MATCH (k)-[ka:SON {key: 'arguments'}]->(a:Identifier)
+WITH n, p, a, ka, pi
+WHERE ka.idx = pi.idx
+MATCH (a)-[:REFERS_TO]->(d)
+WITH n, p, d`
+        ),
+    ].map((toBinding) => `${XHR_READ}
+${toBinding}
+${openCall(where)}
 WITH DISTINCT n, p
-${pga.ret("p.name")}
-UNION
-MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p:Identifier), (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[pi:SON {key: 'params'}]-(fn),
-  (k)-[ka:SON {key: 'arguments'}]->(a:Identifier)-[:REFERS_TO]->(d),
-  (c:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(cp:Identifier), (cm)-[:SON {key: 'object'}]->(co:Identifier)-[:REFERS_TO]->(d),
-  (c)-[ca:SON {key: 'arguments'}]->(u)
-WHERE p.name IN ['responseText', 'responseXML'] AND cp.name = 'open' AND ca.idx = 1 AND ka.idx = pi.idx AND k.type = 'CallExpression' AND (${where})
-  AND (EXISTS { MATCH (k)-[:CALLS]->(fn) } OR EXISTS { MATCH (k)-[:SON {key: 'callee'}]->(fn) })
+${pga.ret("p.name")}`).concat(`${XHR_READ}
+MATCH (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[:SON {key: 'params', idx: 0}]-(fn)<-[:SON {key: 'value'}]-(op)
+WITH n, p, op
+MATCH (op)-[:SON {key: 'key'}]->(ok)
+WITH n, p, op, ok
+WHERE ok.name IN ${CALLBACKS}
+MATCH (op)<-[:SON {key: 'properties'}]-(obj)
+WITH n, p, obj
+MATCH (obj)-[:SON {key: 'properties'}]->(uop)
+WITH n, p, uop
+MATCH (uop)-[:SON {key: 'key'}]->(uk)
+WITH n, p, uop, uk
+WHERE uk.name = 'url'
+MATCH (uop)-[:SON {key: 'value'}]->(u)
+WITH n, p, u
+WHERE ${where}
 WITH DISTINCT n, p
-${pga.ret("p.name")}
-UNION
-MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p:Identifier), (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[:SON {key: 'params', idx: 0}]-(fn)<-[:SON {key: 'value'}]-(op)-[:SON {key: 'key'}]->(ok),
-  (obj)-[:SON {key: 'properties'}]->(op), (obj)-[:SON {key: 'properties'}]->(uop)-[:SON {key: 'key'}]->(uk), (uop)-[:SON {key: 'value'}]->(u)
-WHERE p.name IN ['responseText', 'responseXML'] AND ok.name IN ${CALLBACKS} AND uk.name = 'url' AND (${where})
-WITH DISTINCT n, p
-${pga.ret("p.name")}` },
-    { query: `MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r)
-WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() }
-MATCH (r)-[:REFERS_TO]->(d)<-[:SON {key: 'id'}]-(v)-[:SON {key: 'init'}]->(f)
-MATCH ${FETCH} AND (${where})
-WITH DISTINCT n, p
-${pga.ret("p.name")}
-UNION
-MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r)
-WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() }
-MATCH (r)-[:REFERS_TO]->(d)<-[:SON {key: 'id'}]-(v)-[:SON {key: 'init'}]->(i)-[:SON {key: 'argument'}]->(f)
+${pga.ret("p.name")}`).join("\nUNION\n") },
+    { query: [
+        `MATCH (r)-[:REFERS_TO]->(d)
+WITH n, p, d
+MATCH (d)<-[:SON {key: 'id'}]-(v)
+WITH n, p, v
+MATCH (v)-[:SON {key: 'init'}]->(f)`,
+        `MATCH (r)-[:REFERS_TO]->(d)
+WITH n, p, d
+MATCH (d)<-[:SON {key: 'id'}]-(v)
+WITH n, p, v
+MATCH (v)-[:SON {key: 'init'}]->(i)
+WITH n, p, i
 WHERE i.type IN ['AwaitExpression', 'YieldExpression']
-MATCH ${FETCH} AND (${where})
+MATCH (i)-[:SON {key: 'argument'}]->(f)`,
+        `WITH n, p, r
+WHERE r.type IN ['AwaitExpression', 'YieldExpression']
+MATCH (r)-[:SON {key: 'argument'}]->(f)`,
+        `WITH n, p, r
+WHERE r.type = 'Identifier'
+MATCH (r)-[:REFERS_TO]->(d)
+WITH n, p, d
+MATCH (d)<-[:SON {key: 'params', idx: 0}]-(fn)
+WITH n, p, fn
+MATCH (fn)<-[ta:SON {key: 'arguments'}]-(t:CallExpression)
+WHERE ta.idx = 0
+WITH n, p, t
+MATCH (t)-[:SON {key: 'callee'}]->(tm:MemberExpression)-[:SON {key: 'property'}]->(tp:Identifier)
+WITH n, p, tm, tp
+WHERE tp.name = 'then'
+MATCH (tm)-[:SON {key: 'object'}]->(f)`,
+    ].map((toFetch) => `${JSON_TEXT}
+${toFetch}
+${fetchOf(where)}
 WITH DISTINCT n, p
-${pga.ret("p.name")}
-UNION
-MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r)
-WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() } AND r.type IN ['AwaitExpression', 'YieldExpression']
-MATCH (r)-[:SON {key: 'argument'}]->(f)
-MATCH ${FETCH} AND (${where})
-WITH DISTINCT n, p
-${pga.ret("p.name")}
-UNION
-MATCH ${pga.methodCall("n", "cm", "p")}, (cm)${pga.object}(r:Identifier)-[:REFERS_TO]->(d)<-[:SON {key: 'params', idx: 0}]-(fn)<-[ta:SON {key: 'arguments'}]-(t:CallExpression)-[:SON {key: 'callee'}]->(tm:MemberExpression)-[:SON {key: 'property'}]->(tp:Identifier), (tm)-[:SON {key: 'object'}]->(f)
-WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (n)${pga.arguments()}() } AND ta.idx = 0 AND tp.name = 'then'
-MATCH ${FETCH} AND (${where})
-WITH DISTINCT n, p
-${pga.ret("p.name")}` },
+${pga.ret("p.name")}`).join("\nUNION\n") },
 ];
 
 /** Request URLs that a URL, window.name or message value reaches, also as the `url` of an options object. */
