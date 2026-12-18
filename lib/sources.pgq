@@ -94,8 +94,10 @@ ${pga.ret("'name'")}` },
 };
 
 // jQuery .text() reads a DOM selection. For a mutable binding, every use
-// must be a member receiver to rule out replacing the selection.
-const jqueryFactory = (callee: string) => `${callee}.name IN ['$', 'jQuery'] AND ${pga.isGlobal(callee)}`;
+// must be a member receiver to rule out replacing the selection. The factory is the global $ / jQuery, or a parameter
+// of that name (`jQuery(function ($) { ... })`, `(function ($) { ... })(jQuery)`).
+const jqueryFactory = (callee: string) => `${callee}.name IN ['$', 'jQuery'] AND (${pga.isGlobal(callee)}
+    OR EXISTS { MATCH (${callee})-[:REFERS_TO]->(${callee}d)<-[:SON {key: 'params'}]-(${callee}f) })`;
 const jqueryBinding = (receiver: string) => `(${receiver})${pga.refersTo}(binding:Identifier)<-[:SON {key: 'id'}]-(decl:VariableDeclarator)<-[:SON {key: 'declarations'}]-(statement:VariableDeclaration),
     (decl)${pga.init}${pga.call("init", "jqName")}`;
 const stableJqueryBinding = `${jqueryFactory("jqName")} AND (statement.props CONTAINS '"kind":"const"' OR NOT EXISTS {

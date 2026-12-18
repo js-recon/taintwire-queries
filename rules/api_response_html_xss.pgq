@@ -3,7 +3,7 @@ import { responseBody, urlRead, windowName } from "../lib/sources.pgq";
 import { messageData } from "../lib/postmessage.pgq";
 import { htmlSinks, frameworkHtmlSinks, jsExecSinks, requestUrlSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
-import { exclusions } from "../lib/env.pgq";
+import { exclusions, ieOnlySource } from "../lib/env.pgq";
 import { REASON } from "../lib/barriers.pgq";
 import { pga } from "../lib/pga.pgq";
 
@@ -170,7 +170,7 @@ RETURN s.id AS id, 'request' AS kind, 'a vendor host or static file, and the req
 
 const sinks = [...htmlSinks, ...frameworkHtmlSinks, ...jsExecSinks];
 const flow = (from: PGSelector, extra: PGCypher[] = []): PGSelector => ({
-    interceptors: [...interceptors, ...extra], exclusions, from, mode: "deep", maxHops: 8, cypher: sinks,
+    interceptors: [...interceptors, ...extra], exclusions: [...exclusions, ieOnlySource], from, mode: "deep", maxHops: 8, cypher: sinks,
 });
 
 /**
