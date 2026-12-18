@@ -203,6 +203,44 @@ WHERE p.name IN ['domain'] AND o.name = 'document' AND NOT n.type IN ${pga.liter
 ${pga.ret("p.name + '='")}` },
 ];
 
+/**
+ * An element made by createElement(<tag>): `tag` is a condition on the tag literal t, which must be a string literal
+ * (`template` false) or a template literal with no expressions (true). Its call c reaches o, an Identifier, over 1..6
+ * FLOWS_TO hops, and `tail` goes on from t and o. Written as one UNION branch per length k (k single-hop steps from c,
+ * each from the nodes bound so far, DISTINCT in between): the same o as -[:FLOWS_TO* ACYCLIC 1..6]->, as a walk of k
+ * hops holds a simple path of at most k. Ladybug walks a variable-length pattern from its far end, even after WITH
+ * (minutes per query on a large bundle, also with no createElement call at all); these steps start from the calls.
+ */
+const madeElement = (tag: string, template: boolean, tail: string) =>
+    [1, 2, 3, 4, 5, 6]
+        .map((k) => {
+            const head = `MATCH (p:Identifier) WHERE p.name = 'createElement'
+WITH p
+MATCH (c:CallExpression)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'property'}]->(p)
+WITH DISTINCT c
+${template ? `MATCH (c)-[a:SON {key: 'arguments'}]->(tl:TemplateLiteral)-[:SON {key: 'quasis'}]->(t:TemplateElement)
+WHERE a.idx = 0
+WITH c, t, tl
+WHERE ${tag} AND tl.props CONTAINS '"expressions":[]'` : `MATCH (c)-[a:SON {key: 'arguments'}]->(t:StringLiteral)
+WHERE a.idx = 0
+WITH c, t
+WHERE ${tag}`}`;
+            const hops = Array.from({ length: k }, (_, i) => {
+                const from = i ? `zf${i}` : "c", to = i === k - 1 ? "o" : `zf${i + 1}`;
+                return `MATCH (${from})-[:FLOWS_TO]->(${to})\nWITH DISTINCT t, ${to}`;
+            }).join("\n");
+            return `${head}\n${hops}\nWHERE o.type = 'Identifier'\n${tail}`;
+        })
+        .join("\nUNION\n");
+/** From o: o.<prop> = n with prop one of `props`, where `where` holds on n; RETURN n with kind `kind`. */
+const memberWrite = (props: string, where: string, kind: string) => `MATCH (o)<-[:SON {key: 'object'}]-(m:MemberExpression)-[:SON {key: 'property'}]->(q:Identifier)
+WITH t, m, q
+WHERE q.name IN ${props}
+MATCH (m)<-[:SON {key: 'left'}]-(asg:AssignmentExpression)-[:SON {key: 'right'}]->(n)
+WITH t, q, n
+WHERE ${where}
+RETURN DISTINCT n.id AS id, ${kind} AS kind, ${pga.loc()}`;
+
 /** Loads or runs a script: new Worker/SharedWorker(v), importScripts/setImmediate/execScript(v), navigator.serviceWorker.register(v), $.getScript/globalEval(v), import(v), setAttribute('on*', v), and the src/text/textContent/innerText of an element made with createElement('script'). */
 export const scriptSinks: PGCypher[] = [
     { query: `MATCH ${pga.newCall()}, (c)${pga.arguments("a")}(n)
@@ -229,16 +267,9 @@ ${pga.ret("p.name")}` },
     { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a0")}(k:TemplateLiteral)${pga.quasis}(kq:TemplateElement), (c)${pga.arguments("a1")}(n)
 WHERE p.name IN ['setAttribute'] AND a0.idx = 0 AND a1.idx = 1 AND kq.value STARTS WITH 'on' AND k.props CONTAINS '"expressions":[]' AND NOT n.type IN ${pga.literals}
 ${pga.ret("p.name")}` },
-    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(t:StringLiteral)
-WHERE p.name = 'createElement' AND a.idx = 0 AND t.value = 'script'
-MATCH (c)${pga.flowsTo(1, 6)}(o:Identifier)${pga.of.object}(m:MemberExpression)${pga.property}(q:Identifier), (m)${pga.of.left}(asg:AssignmentExpression)${pga.right}(n)
-WHERE q.name IN ['src', 'text', 'textContent', 'innerText'] AND NOT n.type IN ${pga.literals}
-RETURN DISTINCT n.id AS id, 'script.' + q.name AS kind, ${pga.loc()}` },
-    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(t:TemplateLiteral)${pga.quasis}(tq:TemplateElement)
-WHERE p.name = 'createElement' AND a.idx = 0 AND tq.value = 'script' AND t.props CONTAINS '"expressions":[]'
-MATCH (c)${pga.flowsTo(1, 6)}(o:Identifier)${pga.of.object}(m:MemberExpression)${pga.property}(q:Identifier), (m)${pga.of.left}(asg:AssignmentExpression)${pga.right}(n)
-WHERE q.name IN ['src', 'text', 'textContent', 'innerText'] AND NOT n.type IN ${pga.literals}
-RETURN DISTINCT n.id AS id, 'script.' + q.name AS kind, ${pga.loc()}` },
+    ...[false, true].map((template) => ({
+        query: madeElement("t.value = 'script'", template, memberWrite("['src', 'text', 'textContent', 'innerText']", `NOT n.type IN ${pga.literals}`, "'script.' + q.name")),
+    })),
 ];
 
 /** A router object: Next's useRouter() (also bound to a name), Vue's $router, or a name `router`/`Router`. */
@@ -277,20 +308,18 @@ ${pga.ret("'setAttribute'")}` },
     { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a0")}(k), (c)${pga.arguments("a1")}(n)
 WHERE p.name = 'setAttribute' AND a0.idx = 0 AND a1.idx = 1 AND NOT k.type IN ['StringLiteral', 'TemplateLiteral'] AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
 ${pga.ret("'setAttribute:dynamic'")}` },
-    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(t:StringLiteral)
-WHERE p.name = 'createElement' AND a.idx = 0 AND t.value IN ['iframe', 'frame']
-MATCH (c)${pga.flowsTo(1, 6)}(o:Identifier)${pga.of.object}(m:MemberExpression)${pga.property}(q:Identifier), (m)${pga.of.left}(asg:AssignmentExpression)${pga.right}(n)
-WHERE q.name = 'src' AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
-RETURN DISTINCT n.id AS id, t.value + '.src' AS kind, ${pga.loc()}` },
+    { query: madeElement("t.value IN ['iframe', 'frame']", false, memberWrite("['src']", `NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}`, "t.value + '.src'")) },
     // The frame kept in an object: o = {element: frame} ... o.element.src = v. FLOWS_TO doesn't follow an object
     // literal's property to a later read of it, so the property is joined by name.
     // shortcut: one property level of a var-declared object, upgrade when taintwire models object properties.
-    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(t:StringLiteral)
-WHERE p.name = 'createElement' AND a.idx = 0 AND t.value IN ['iframe', 'frame']
-MATCH (c)${pga.flowsTo(1, 6)}(v:Identifier)${pga.of.value}(pr:ObjectProperty)${pga.key}(pk:Identifier), (pr)<-[:SON {key: 'properties'}]-(:ObjectExpression)<-[:SON {key: 'init'}]-(:VariableDeclarator)-[:SON {key: 'id'}]->(did:Identifier)
-MATCH (did)${pga.referencedBy}(oi:Identifier)${pga.of.object}(mm:MemberExpression)${pga.property}(mp:Identifier), (mm)${pga.of.object}(m:MemberExpression)${pga.property}(q:Identifier), (m)${pga.of.left}(asg:AssignmentExpression)${pga.right}(n)
-WHERE mp.name = pk.name AND q.name = 'src' AND NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}
-RETURN DISTINCT n.id AS id, t.value + '.src' AS kind, ${pga.loc()}` },
+    { query: madeElement("t.value IN ['iframe', 'frame']", false, `MATCH (o)${pga.of.value}(pr:ObjectProperty)${pga.key}(pk:Identifier)
+WITH t, pr, pk
+MATCH (pr)<-[:SON {key: 'properties'}]-(:ObjectExpression)<-[:SON {key: 'init'}]-(:VariableDeclarator)-[:SON {key: 'id'}]->(did:Identifier)
+WITH t, pk, did
+MATCH (did)${pga.referencedBy}(oi:Identifier)${pga.of.object}(mm:MemberExpression)${pga.property}(mp:Identifier)
+WITH t, pk, mm, mp
+WHERE mp.name = pk.name
+${memberWrite("['src']", `NOT n.type IN ${pga.literalsNoRegExp} AND NOT ${sameOrigin("n")}`, "t.value + '.src'").replace("MATCH (o)<-[:SON {key: 'object'}]-(m:MemberExpression)", "MATCH (mm)<-[:SON {key: 'object'}]-(m:MemberExpression)")}`) },
 ];
 
 /** A URL attribute of an element: el.src/action/formAction/poster/srcset/background/ping/codebase/cite = v, the .data of an <object> from createElement, setAttribute/setAttributeNS of those names (and data, xlink:href), and jQuery .attr/.prop('href'/'src'/..., v). */
@@ -300,11 +329,7 @@ WHERE p.name IN ['src', 'action', 'formAction', 'poster', 'srcset', 'background'
 ${pga.ret("p.name + '='")}` },
     // .data is the URL only on an <object>; on anything else it is a plain field (a component's data, an event's
     // payload), so the element must come from createElement('object').
-    { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(t:StringLiteral)
-WHERE p.name = 'createElement' AND a.idx = 0 AND lower(t.value) = 'object'
-MATCH (c)${pga.flowsTo(1, 6)}(o:Identifier)${pga.of.object}(m:MemberExpression)${pga.property}(q:Identifier), (m)${pga.of.left}(asg:AssignmentExpression)${pga.right}(n)
-WHERE q.name = 'data' AND NOT n.type IN ${pga.literals}
-RETURN DISTINCT n.id AS id, 'object.data=' AS kind, ${pga.loc()}` },
+    { query: madeElement("lower(t.value) = 'object'", false, memberWrite("['data']", `NOT n.type IN ${pga.literals}`, "'object.data='")) },
     { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a0")}(k:StringLiteral), (c)${pga.arguments("a1")}(n)
 WHERE p.name IN ['setAttribute'] AND a0.idx = 0 AND a1.idx = 1 AND k.value IN ['data', 'poster', 'srcset', 'xlink:href', 'background', 'ping', 'codebase', 'cite'] AND NOT n.type IN ${pga.literals}
 ${pga.ret("p.name")}` },
