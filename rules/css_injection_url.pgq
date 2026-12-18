@@ -1,12 +1,49 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
+
+/**
+ * A restore: the sink writes el.style.P back from a read of el.style.P on the flow (same binding, same property), as a
+ * focus helper does on blur. The value written is the element's own earlier style; the URL value only picked the element.
+ * From the sink's assignment, then from the $path reads, one step at a time.
+ */
+const styleRestore: PGCypher = {
+    query: `MATCH (zk) WHERE zk.id = $sink
+MATCH (za:AssignmentExpression)-[:SON {key: 'right'}]->(zk)
+WITH za
+MATCH (za)-[:SON {key: 'left'}]->(zl:MemberExpression)
+WITH zl
+MATCH (zl)-[:SON {key: 'property'}]->(zlp:Identifier)
+WITH zl, zlp
+MATCH (zl)-[:SON {key: 'object'}]->(zls:MemberExpression)
+WITH zlp, zls
+MATCH (zls)-[:SON {key: 'object'}]->(zlo:Identifier)
+WITH zlp, zlo
+MATCH (zlo)-[:REFERS_TO]->(zd)
+WITH zlp.name AS prop, zd
+MATCH (zr:MemberExpression) WHERE zr.id IN $path
+MATCH (zr)-[:SON {key: 'property'}]->(zrp:Identifier)
+WITH prop, zd, zr, zrp
+WHERE zrp.name = prop
+MATCH (zr)-[:SON {key: 'object'}]->(zrs:MemberExpression)
+WITH zd, zr, zrs
+MATCH (zrs)-[:SON {key: 'property'}]->(zrsp:Identifier)
+WITH zd, zr, zrs, zrsp
+WHERE zrsp.name = 'style'
+MATCH (zrs)-[:SON {key: 'object'}]->(zro:Identifier)
+WITH zd, zr, zro
+MATCH (zro)-[:REFERS_TO]->(zd2)
+WITH zr, zd, zd2
+WHERE zd2.id = zd.id
+RETURN DISTINCT zr.id AS id, 'restore' AS kind, 'writes back the element style it read' AS text, '${REASON.styleRestore}' AS barrier, ${pga.loc("zr")}`,
+};
 
 /** URL-derived value reaches a style sink */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, styleRestore],
     exclusions,
     from: [urlRead, windowName],
     mode: "deep",
@@ -33,7 +70,7 @@ export default {
     name: `CSS injection: URL or window.name value reaches a style sink`,
     severity: "low",
     message: `URL-derived value reaches a style sink`,
-    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into element.style.<property> (a value ending in a + "px"-style unit is left out: one property setter can't break out of that property), element.style, CSSStyleDeclaration.setProperty(), CSSStyleSheet.insertRule() or replaceSync(). Attacker CSS can exfiltrate attribute values with selectors and url(), or overlay the UI. style.cssText is reported by detect_taintwire_dom_xss_url.`,
+    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into element.style.<property> (a value ending in a + "px"-style unit is left out: one property setter can't break out of that property), element.style, CSSStyleDeclaration.setProperty(), CSSStyleSheet.insertRule() or replaceSync(). Attacker CSS can exfiltrate attribute values with selectors and url(), or overlay the UI. style.cssText is reported by detect_taintwire_dom_xss_url. A write that only restores the same element's earlier style (a focus helper on blur) is reported as suppressed.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],
