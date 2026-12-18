@@ -7,6 +7,10 @@
 #            false, and raise `version` (and package.json), once a taintwire release has those features.
 #   branch   the js-recon/taintwire branch to build when dev is true.
 #
+# Unreleased engine features the rules use (dev: true):
+#   - the returnsParamOrFalsy function summary in props (lib/confinements.pgq shape(): a helper that returns its
+#     argument or a falsy value). Inert without it; only tests/open_redirect_url/pos-helper-returns-argument needs it.
+#
 version: 0.2.0-alpha.9
-dev: false
+dev: true
 branch: dev

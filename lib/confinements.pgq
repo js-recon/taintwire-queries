@@ -29,7 +29,7 @@
 // first tainted part as a marker: "⊕" for encodeURIComponent(...) (no "/", "\", ":", "<", "?" or "#" can come out),
 // "⓪" for parseInt/parseFloat/Number(...), "?⊕" for a qs-style stringify(o, {addQueryPrefix: true}), "◆" for anything else. Each kind is then a regex on the shape up to the
 // marker (a raw location.search / location.hash part is "?◇" / "#◇": it is always "" or starts with that
-// character). A tainted part is one that holds a $flow node, so a prefix part tainted by the same source ends the prefix.
+// character; also when a helper that returns its argument or a falsy value passes it through, see helperCalls). A tainted part is one that holds a $flow node, so a prefix part tainted by the same source ends the prefix.
 import type { PGCypher } from "@js-recon/taintwire";
 import { pga } from "./pga.pgq";
 import { type Kind, REASON, RESOURCE, WHY, kindBarrier, resourceSink } from "./barriers.pgq";
@@ -61,12 +61,45 @@ const NOT_FIXED = "§◆"; // the character there is not known
 const JS_SPACE = " \\x09\\x0a\\x0b\\x0c\\x0d\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
 
 /**
- * MATCHes the last string join on $path (c) and binds `pre`: its shape up to and including the first tainted
- * part's marker. `anchor` is an optional MATCH that must hold first (the sink's call, for selectors).
+ * `raw`: the calls on $path that return a raw location.search / location.hash or a falsy value, as "<id>|search" /
+ * "<id>|hash". The callee is the one function the call may reach, and the engine's `returnsParamOrFalsy` summary in
+ * its props names the argument it returns (a sanitizer that returns its argument or null). A falsy result joins as
+ * fixed text ("null", "") with no attacker part, so the part is still "?◇" / "#◇". Graphs built before the summary
+ * have none, so `raw` is empty there. Grouped by the anchor's k: an aggregate over no rows is one row, which would
+ * undo an anchor that matched nothing (a srcdoc sink). One step per MATCH from the bound node, filters only in the
+ * CASE: Ladybug plans a pattern from two bound nodes, or with a filter on its new node, over the whole graph.
  */
-const shape = (anchor = "") => `${anchor}
+const helperCalls = `OPTIONAL MATCH (zk:CallExpression) WHERE zk.id IN $path
+WITH k, zk
+OPTIONAL MATCH (zk)-[zkc:CALLS]->(zkf)
+WITH k, zk, zkc, zkf
+OPTIONAL MATCH (zk)-[zka:SON {key: 'arguments'}]->(zkx)
+WITH k, zk, zkc, zkf, zka, zkx
+OPTIONAL MATCH (zkx)-[:SON {key: 'property'}]->(zkq)
+WITH k, zk, zkc, zkf, zka, zkx, zkq
+OPTIONAL MATCH (zkx)-[:SON {key: 'object'}]->(zko)
+WITH k, zk, zkc, zkf, zka, zkx, zkq, zko
+OPTIONAL MATCH (zko)-[:SON {key: 'property'}]->(zkol)
+WITH k, collect(CASE WHEN zkc.candidates = 1 AND zkf.props ENDS WITH (',"returnsParamOrFalsy":' + cast(zka.idx, 'STRING') + '}')
+    AND zkx.type = 'MemberExpression' AND ${oneOf("zkq.name", ["search", "hash"])} AND (coalesce(zko.name, '') = 'location' OR coalesce(zkol.name, '') = 'location')
+  THEN zk.id + '|' + zkq.name END) AS raws
+// as an UNWIND variable: a collect() result used in the later collect() is inlined by the binder (nested aggregation)
+UNWIND [raws] AS raw`;
+/** "?◇" / "#◇" when x is one of the `raw` calls, else NULL. */
+const rawCall = (x: string) => `CASE WHEN list_contains(raw, ${x}.id + '|search') THEN '?◇' WHEN list_contains(raw, ${x}.id + '|hash') THEN '#◇' END`;
+/** The part p is a `raw` call: itself, `call || ""`, a name bound to the call, or to `call || ""`. */
+const viaHelper = `coalesce(${rawCall("p")}, ${rawCall("pdi")},
+      CASE WHEN p.type = 'LogicalExpression' AND p.operator = '||' AND pr.type = 'StringLiteral' AND pr.value = '' THEN ${rawCall("pl0")} END,
+      CASE WHEN pdi.type = 'LogicalExpression' AND pdi.operator = '||' AND pdr.type = 'StringLiteral' AND pdr.value = '' THEN ${rawCall("pdl")} END)`;
+
+/**
+ * MATCHes the last string join on $path (c) and binds `pre`: its shape up to and including the first tainted
+ * part's marker. `anchor` is a MATCH that must hold first and binds the sink as k (urlSink, jquerySink).
+ */
+const shape = (anchor: string) => `${anchor}
+${helperCalls}
 MATCH (zc) WHERE zc.id IN $path AND ${joins("zc")}
-WITH max(list_position($path, zc.id)) AS last
+WITH raw, max(list_position($path, zc.id)) AS last
 MATCH (c) WHERE c.id = list_extract($path, last)
 MATCH (p) WHERE ${within("p", "c")} AND p.id <> c.id AND NOT ${joins("p")} AND NOT ${concatMember("p")}
   AND NOT EXISTS { MATCH (zp)-[:SON {key: 'property'}]->(p) WHERE ${concatMember("zp")} }
@@ -88,6 +121,10 @@ OPTIONAL MATCH (pa)-[:SON {key: 'property'}]->(paq), (pa)-[:SON {key: 'object'}]
 OPTIONAL MATCH (pao)-[:SON {key: 'property'}]->(paol)
 OPTIONAL MATCH (p)-[:SON {key: 'left'}]->(pl)-[:SON {key: 'property'}]->(plq), (pl)-[:SON {key: 'object'}]->(plo)
 OPTIONAL MATCH (p)-[:SON {key: 'right'}]->(pr)
+OPTIONAL MATCH (p)-[:SON {key: 'left'}]->(pl0)
+// the same || "" behind a name: B = f(location.search) || ""
+OPTIONAL MATCH (pdi)-[:SON {key: 'left'}]->(pdl)
+OPTIONAL MATCH (pdi)-[:SON {key: 'right'}]->(pdr)
 // a qs-style stringify(obj, {addQueryPrefix: true | !0}): "" or "?" and encoded pairs
 OPTIONAL MATCH (p)-[pqa:SON {key: 'arguments'}]->(pqo)-[:SON {key: 'properties'}]->(pqp)-[:SON {key: 'key'}]->(pqk) WHERE pqa.idx = 1 AND pqk.name = 'addQueryPrefix'
 OPTIONAL MATCH (pqp)-[:SON {key: 'value'}]->(pqv)
@@ -123,6 +160,7 @@ WITH c.id AS cid, c.file AS file, c.line AS line, c.col AS col, lpad(cast(p.star
       THEN CASE pdaq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
     WHEN zt IS NOT NULL AND p.type = 'LogicalExpression' AND p.operator = '||' AND ${oneOf("plq.name", ["search", "hash"])} AND coalesce(plo.name, '') = 'location'
       AND pr.type = 'StringLiteral' AND pr.value = '' THEN CASE plq.name WHEN 'search' THEN '?◇' ELSE '#◇' END
+    WHEN zt IS NOT NULL AND ${viaHelper} IS NOT NULL THEN ${viaHelper}
     WHEN zt IS NOT NULL THEN '◆'
     WHEN ${oneOf("p.type", ["StringLiteral", "TemplateElement", "NumericLiteral"])} THEN cast(p.value, 'STRING')
     WHEN p.type = 'Identifier' AND pdi.type = 'StringLiteral' THEN cast(pdi.value, 'STRING')
