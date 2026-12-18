@@ -118,4 +118,8 @@ export const REASON = {
     analyticsHeader: "the value goes into a fixed analytics or referrer request header, which the server only records, and fetch/XHR reject CR/LF in it",
     fixedChoice: "the check only picks between values the code fixes, so a bypass switches to another fixed value and grants nothing",
     parseOnlyTested: "the parsed value is dropped or only tested for truthiness, a validity check: no parsed field reaches the page",
+    stringifyClone: "the parsed text is the output of JSON.stringify, a deep copy: the value is encoded as JSON, so it can add no keys",
+    lookupKey: "the value only picks which stored item is read (getItem key): the parsed text is what the app stored, not the value",
+    styleRestore: "the value is the earlier inline style of the same element, read and written back to the same property",
+    calledClobber: "the clobbered value is called on the way: a DOM element or collection is not a function, so the call throws before the sink",
 } as const;
