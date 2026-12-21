@@ -159,90 +159,64 @@ const always = (...uses: string[]): PGCypher => ({
 
 // (a) A vendor host or static file named in a config object: `var cfg = { helper: "https://cdn.vendor.example/x.js" }`,
 // and the request URL is `cfg.helper` or starts with it. Each MATCH below goes one step from bound nodes.
-/** The string literals that name a vendor host, a static file or an oEmbed endpoint. */
-/** Names of merge helpers: Object.assign, jQuery/lodash extend, merge, defaults, mixin. */
-const MERGE = pga.list(['assign', 'extend', 'merge', 'defaults', 'defaultsDeep', 'mixin']);
-const FIXED_STRING = `MATCH (zl:StringLiteral) WHERE ${fixedLiteral("zl")}
-WITH zl AS a0`;
-/** From a0 up through d - 1 parts of a built value (call arguments, `+` operands, sequence items) to the value it ends in. */
-const upInner = (d: number) => Array.from({ length: d - 1 }, (_, i) => `MATCH (a${i})<-[e${i + 1}:SON]-(a${i + 1})
-WITH a${i + 1}, e${i + 1} WHERE e${i + 1}.key IN ['arguments', 'left', 'right', 'expressions'] AND a${i + 1}.type IN ['CallExpression', 'BinaryExpression', 'SequenceExpression']`).join("\n");
+/** Parts of a built value a fixed literal may sit in (call arguments, `+` operands, sequence items), and those values. */
+const INNER = pga.list(["arguments", "left", "right", "expressions"]);
+const BUILT = pga.list(["CallExpression", "BinaryExpression", "SequenceExpression"]);
 /**
- * The keys (Identifier nodes) of config entries `k: <value holding a fixed literal>`, at most 3 levels deep, of an object
- * literal that a variable holds (`var cfg = {...}` or `cfg = {...}`). An object nested in another one (a store's initial
- * state) or held by a property (`this.cfg = {...}`) is not taken: what replaces it later can't be followed here.
+ * Non-computed reads `x.k` of config keys k. A key counts when a config entry `k: <value holding a fixed literal>` (the
+ * literal at most 3 levels deep, in call arguments, `+` operands or sequence items) sits in an object literal that a
+ * variable holds (`var cfg = {...}` or `cfg = {...}`), every reference to that variable is a non-computed member read
+ * `cfg.x` (the declaration and a reassignment to another object literal aside), and every definition of k in the file
+ * is such an entry: no other `k: v` property (an API path, a value from elsewhere) and no `x.k = v` write.
+ * A reference that is not a member read (`cfg[i] = v`, `Object.assign(cfg, opts)`, `{ ...cfg }`, `return cfg`,
+ * `f(cfg)`, `cfg = v`) means the object can change or escape, and where its entries come from then can't be followed
+ * here, so its responses stay reported. An object nested in another one (a store's initial state) or held by a
+ * property (`this.cfg = {...}`) is not taken either.
+ * One scan of the literals; every later step is a MATCH or OPTIONAL MATCH from bound nodes (a node has one parent).
  */
-const cfgKeys: PGSelector = {
+const cfgReads: PGSelector = {
     cypher: [
-        ...[1, 2, 3].map((d) => ({ query: `${FIXED_STRING}
-${upInner(d)}
-MATCH (a${d - 1})<-[:SON {key: 'value'}]-(op)
-WITH op WHERE op.type = 'ObjectProperty' AND op.props CONTAINS '"computed":false'
+        { query: `MATCH (zl:StringLiteral) WHERE ${fixedLiteral("zl")}
+WITH zl
+MATCH (zl)<-[e1:SON]-(a1)
+WITH e1.key AS k1, a1
+OPTIONAL MATCH (a1)<-[e2:SON]-(a2)
+WITH k1, a1, e2.key AS k2, a2
+OPTIONAL MATCH (a2)<-[e3:SON]-(a3)
+WITH CASE WHEN k1 = 'value' THEN a1.id
+    WHEN k1 IN ${INNER} AND a1.type IN ${BUILT} AND k2 = 'value' THEN a2.id
+    WHEN k1 IN ${INNER} AND a1.type IN ${BUILT} AND k2 IN ${INNER} AND a2.type IN ${BUILT} AND e3.key = 'value' THEN a3.id END AS opid
+WITH DISTINCT opid WHERE opid IS NOT NULL
+MATCH (op:ObjectProperty) WHERE op.id = opid
+WITH op WHERE op.props CONTAINS '"computed":false'
 MATCH (op)<-[:SON {key: 'properties'}]-(obj)
 WITH op, obj
 MATCH (obj)<-[ho:SON]-(h)
 WITH op, ho, h WHERE (ho.key = 'init' AND h.type = 'VariableDeclarator' AND h.props CONTAINS '"id":{"type":"Identifier"')
     OR (ho.key = 'right' AND h.type = 'AssignmentExpression' AND h.props CONTAINS '"left":{"type":"Identifier"')
 MATCH (op)-[:SON {key: 'key'}]->(k)
-WITH DISTINCT k WHERE k.type = 'Identifier'
-RETURN k.id AS id` })),
-        always(),
-    ],
-};
-/**
- * Config keys whose object can be overridden, so they name no fixed host: the variable that holds the config object is
- * the target of a computed write `cfg[i] = v`, of a reassignment `cfg = v` (not an object literal), of a merge call
- * (`Object.assign(cfg, opts)`, `$.extend(cfg, opts)`), or is spread into an object literal with other members
- * (`{ ...cfg, ...opts }`). Whether the merged options are attacker-reachable is not decided here (a page's own call
- * `window.init(id, opts)` has no call edge to follow), so any such override keeps the response reported.
- * `x.k = v` writes of the key itself are handled in cfgReads.
- */
-const overriddenKeys: PGSelector = {
-    uses: { fk: cfgKeys },
-    cypher: [
-        `MATCH (bi)<-[:SON {key: 'object'}]-(lm)
-WITH k, lm WHERE lm.type = 'MemberExpression' AND lm.props CONTAINS '"computed":true'
-MATCH (lm)<-[:SON {key: 'left'}]-(asg)
-WITH k, asg WHERE asg.type = 'AssignmentExpression'`,
-        `MATCH (bi)<-[:SON {key: 'left'}]-(asg)
-WITH k, asg WHERE asg.type = 'AssignmentExpression'
-MATCH (asg)-[:SON {key: 'right'}]->(n)
-WITH k, n WHERE n.type <> 'ObjectExpression'`,
-        `MATCH (bi)<-[:SON {key: 'arguments'}]-(c)
-WITH k, c WHERE c.type = 'CallExpression'
-MATCH (c)-[:SON {key: 'callee'}]->(cf)
-WITH k, cf WHERE cf.name IN ${MERGE} OR EXISTS { MATCH (cf)-[:SON {key: 'property'}]->(cp) WHERE cp.name IN ${MERGE} }`,
-        `MATCH (bi)<-[:SON {key: 'argument'}]-(sp)
-WITH k, sp WHERE sp.type = 'SpreadElement'
-MATCH (sp)<-[:SON {key: 'properties'}]-(o2)
-WITH k, o2
-MATCH (o2)-[:SON {key: 'properties'}]->(q)
-WITH k, count(q) AS nq WHERE nq > 1`,
-    ].flatMap((tail) => [
-        "MATCH (obj)<-[:SON {key: 'init'}]-(h)\nWITH k, h\nMATCH (h)-[:SON {key: 'id'}]->(d)",
-        "MATCH (obj)<-[:SON {key: 'right'}]-(h)\nWITH k, h\nMATCH (h)-[:SON {key: 'left'}]->(hl)\nWITH k, hl\nMATCH (hl)-[:REFERS_TO]->(d)",
-    ].map((holder) => ({ query: `MATCH (k) WHERE k.id IN $fk
-WITH k
-MATCH (k)<-[:SON {key: 'key'}]-(op)
-WITH k, op
-MATCH (op)<-[:SON {key: 'properties'}]-(obj)
-WITH k, obj
-${holder}
-WITH k, d
-MATCH (d)<-[:REFERS_TO]-(bi)
-WITH k, bi
-${tail}
-RETURN DISTINCT k.id AS id` }))).concat(always("fk")),
-};
-
-/**
- * Non-computed reads `x.k` of a config key k, when every definition of k in the file is such a config entry whose
- * object is not overridden: no other `k: v` property (an API path, a value from elsewhere), no `x.k = v` write.
- */
-const cfgReads: PGSelector = {
-    uses: { fk: cfgKeys, ok: overriddenKeys },
-    cypher: [
-        { query: `MATCH (k) WHERE k.id IN $fk AND NOT k.id IN $ok
+WITH k, h WHERE k.type = 'Identifier'
+OPTIONAL MATCH (h)-[:SON {key: 'id'}]->(di)
+WITH k, h, di
+OPTIONAL MATCH (h)-[:SON {key: 'left'}]->(hl)
+WITH k, di, hl
+OPTIONAL MATCH (hl)-[:REFERS_TO]->(dr)
+WITH k, di, dr
+OPTIONAL MATCH (di)<-[:REFERS_TO]-(b1)
+WITH k, dr, b1
+OPTIONAL MATCH (dr)<-[:REFERS_TO]-(b2)
+WITH k, b1, b2
+OPTIONAL MATCH (b1)<-[s1:SON]-(p1)
+WITH k, b2, s1, p1
+OPTIONAL MATCH (b2)<-[s2:SON]-(p2)
+WITH k, s1, p1, s2, p2
+OPTIONAL MATCH (p1)-[:SON {key: 'right'}]->(r1)
+WITH k, s1, p1, s2, p2, r1
+OPTIONAL MATCH (p2)-[:SON {key: 'right'}]->(r2)
+WITH k, coalesce(s1.key, s2.key) AS sk, coalesce(p1.type, p2.type) AS pt, coalesce(p1.props, p2.props) AS pp, coalesce(r1.type, r2.type) AS rt
+WITH k, sum(CASE WHEN sk IS NULL OR sk = 'id' OR (sk = 'object' AND pt = 'MemberExpression' AND pp CONTAINS '"computed":false')
+    OR (sk = 'left' AND pt = 'AssignmentExpression' AND rt = 'ObjectExpression') THEN 0 ELSE 1 END) AS escapes
+WITH k, escapes WHERE escapes = 0
 WITH k.file AS file, k.name AS name, count(DISTINCT k) AS nf
 MATCH (x:Identifier) WHERE x.name = name AND x.file = file
 WITH nf, x
@@ -256,63 +230,64 @@ WHERE nd = nf
 UNWIND reads AS r
 WITH r WHERE r IS NOT NULL
 RETURN r AS id` },
-        always("fk", "ok"),
+        always(),
     ],
 };
 /** URL values that start with a config read: the read itself, or a `read + ...` chain. */
 const cfgValues: PGSelector = {
     uses: { cr: cfgReads },
     cypher: [
-        { query: `MATCH (m) WHERE m.id IN $cr RETURN m.id AS id` },
+        { query: `MATCH (m:MemberExpression) WHERE m.id IN $cr RETURN m.id AS id` },
         { query: `MATCH (m:MemberExpression) WHERE m.id IN $cr
 WITH m
 MATCH (m)<-[:SON {key: 'left'}]-(b)
 WITH m, b WHERE b.type = 'BinaryExpression'
 MATCH (e:BinaryExpression) WHERE e.file = m.file AND e.startOffset = m.startOffset AND e.props CONTAINS '"operator":"+"'
 RETURN e.id AS id` },
+        always("cr"),
     ],
 };
-/** Values, and the names whose initializer or assigned value is one of them: `var url = cfg.api + "/vote"; open("GET", url)`. */
-const valueNames = (v: string): PGCypher[] => [
-    { query: `MATCH (e) WHERE e.id IN $${v} RETURN e.id AS id` },
-    { query: `MATCH (e) WHERE e.id IN $${v}
-WITH e
-MATCH (e)<-[:SON {key: 'init'}]-(dv)
-WITH dv
-MATCH (dv)-[:SON {key: 'id'}]->(d)
-WITH d
-MATCH (d)<-[:REFERS_TO]-(u)
-RETURN u.id AS id` },
-    { query: `MATCH (e) WHERE e.id IN $${v}
-WITH e
-MATCH (e)<-[:SON {key: 'right'}]-(asg)
-WITH asg WHERE asg.type = 'AssignmentExpression'
-MATCH (asg)-[:SON {key: 'left'}]->(l)
-WITH l
-MATCH (l)-[:REFERS_TO]->(d)
-WITH d
-MATCH (d)<-[:REFERS_TO]-(u)
-RETURN u.id AS id` },
-];
-/** Request URL candidates of shape (a). Holds one always-there row (from cfgKeys). */
-const cfgUrls: PGSelector = { uses: { v: cfgValues }, cypher: valueNames("v") };
+/** From a declarator or an assignment to a name (bound as h), the binding d. */
+const TO_DECL = {
+    init: "MATCH (h)-[:SON {key: 'id'}]->(d)",
+    right: "MATCH (h)-[:SON {key: 'left'}]->(l)\nWITH l\nMATCH (l)-[:REFERS_TO]->(d)",
+};
+/** Every identifier that refers to binding d. */
+const REFS = "WITH d\nMATCH (d)<-[:REFERS_TO]-(u)\nRETURN u.id AS id";
+/** Request URL candidates of shape (a): the values, and the names whose initializer or assigned value is one: `var url = cfg.api + "/vote"`. */
+const cfgUrls: PGSelector = {
+    uses: { v: cfgValues },
+    cypher: [
+        ...["MemberExpression", "BinaryExpression"].flatMap((t) => [
+            { query: `MATCH (e:${t}) WHERE e.id IN $v RETURN e.id AS id` },
+            { query: `MATCH (e:${t}) WHERE e.id IN $v\nWITH e\nMATCH (e)<-[:SON {key: 'init'}]-(h)\nWITH h\n${TO_DECL.init}\n${REFS}` },
+            { query: `MATCH (e:${t}) WHERE e.id IN $v\nWITH e\nMATCH (e)<-[:SON {key: 'right'}]-(h)\nWITH h WHERE h.type = 'AssignmentExpression'\n${TO_DECL.right}\n${REFS}` },
+        ]),
+        always("v"),
+    ],
+};
 
 // (b) An SVG sprite: the request URL is read from the href / xlink:href attribute of a <use> element of the page
 // (`uses = document.getElementsByTagName("use")`, `uses[i].getAttribute("href")`), with nothing appended.
-/** The variables that some assignment or initializer sets to the page's <use> elements. */
+/** The variables that an initializer or an assignment sets to the page's <use> elements. */
 const useLists: PGSelector = {
     cypher: [
-        ...["MATCH (c)<-[:SON {key: 'init'}]-(h)\nWITH h\nMATCH (h)-[:SON {key: 'id'}]->(d)",
-            "MATCH (c)<-[:SON {key: 'right'}]-(h)\nWITH h WHERE h.type = 'AssignmentExpression'\nMATCH (h)-[:SON {key: 'left'}]->(l)\nWITH l\nMATCH (l)-[:REFERS_TO]->(d)"].map((toVar) => ({
-            query: `MATCH (f:Identifier) WHERE f.name IN ['getElementsByTagName', 'querySelectorAll']
+        { query: `MATCH (f:Identifier) WHERE f.name IN ['getElementsByTagName', 'querySelectorAll']
 WITH f
 MATCH (c:CallExpression)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'property'}]->(f)
 WITH c, f
 MATCH (c)-[a:SON {key: 'arguments'}]->(s)
 WITH c, f, a, s WHERE a.idx = 0 AND (s.value = 'use' OR (f.name = 'querySelectorAll' AND s.value =~ '(?i)([^,]*[ >])?use'))
-${toVar}
-RETURN DISTINCT d.id AS id`,
-        })),
+MATCH (c)<-[cs:SON]-(h)
+WITH cs.key AS ck, h
+OPTIONAL MATCH (h)-[:SON {key: 'id'}]->(di)
+WITH ck, h, di
+OPTIONAL MATCH (h)-[:SON {key: 'left'}]->(hl)
+WITH ck, h, di, hl
+OPTIONAL MATCH (hl)-[:REFERS_TO]->(dr)
+WITH CASE WHEN ck = 'init' AND h.type = 'VariableDeclarator' THEN di.id WHEN ck = 'right' AND h.type = 'AssignmentExpression' THEN dr.id END AS id
+WITH DISTINCT id WHERE id IS NOT NULL
+RETURN id` },
         always(),
     ],
 };
@@ -336,8 +311,8 @@ RETURN DISTINCT c.id AS id` },
         always("ul"),
     ],
 };
-/** Initializers and assigned values that hold such a read and append nothing to it (no `+`, no template literal). */
-const spriteValues: PGSelector = {
+/** Initializers and assignments whose value holds such a read and appends nothing to it (no `+`, no template literal). */
+const spriteHolders: PGSelector = {
     uses: { hr: useHrefs },
     cypher: ["VariableDeclarator", "AssignmentExpression"].map((t) => ({
         query: `MATCH (c:CallExpression) WHERE c.id IN $hr
@@ -345,15 +320,22 @@ WITH c
 MATCH (h:${t}) WHERE h.file = c.file AND h.startOffset < c.startOffset AND h.endOffset >= c.endOffset
 WITH c, h
 MATCH (h)-[hs:SON]->(hv)
-WITH c, hv, hs WHERE hs.key IN ['init', 'right'] AND hv.startOffset <= c.startOffset AND hv.endOffset >= c.endOffset
+WITH c, h, hv, hs WHERE hs.key IN ['init', 'right'] AND hv.startOffset <= c.startOffset AND hv.endOffset >= c.endOffset
 OPTIONAL MATCH (zb) WHERE zb.file = hv.file AND zb.startOffset >= hv.startOffset AND zb.endOffset <= hv.endOffset AND ((zb.type = 'BinaryExpression' AND zb.props CONTAINS '"operator":"+"') OR zb.type = 'TemplateLiteral')
-WITH hv, count(zb) AS nb
+WITH h, count(zb) AS nb
 WHERE nb = 0
-RETURN DISTINCT hv.id AS id`,
+RETURN DISTINCT h.id AS id`,
     })).concat(always("hr")),
 };
-/** Request URL candidates of shape (b). */
-const spriteUrls: PGSelector = { uses: { v: spriteValues }, cypher: valueNames("v") };
+/** Request URL candidates of shape (b): the names such an initializer or assignment sets. */
+const spriteUrls: PGSelector = {
+    uses: { v: spriteHolders },
+    cypher: [
+        { query: `MATCH (h:VariableDeclarator) WHERE h.id IN $v\nWITH h\n${TO_DECL.init}\n${REFS}` },
+        { query: `MATCH (h:AssignmentExpression) WHERE h.id IN $v\nWITH h\n${TO_DECL.right}\n${REFS}` },
+        always("v"),
+    ],
+};
 
 /** Tied to a request for a vendor host or static file: a literal (fixedTarget), a config entry (a) or a <use> href (b). */
 const vendorTarget = `(u.id IN $cfg OR u.id IN $sprite OR ${fixedTarget})`;
@@ -392,7 +374,7 @@ export default {
     name: `Stored XSS: HTTP response data reaches an HTML or JavaScript execution sink`,
     severity: "medium",
     message: `response data reaches an HTML or JavaScript execution sink`,
-    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS; if a URL, window.name or message value reaches the request URL, the attacker picks what is fetched. A response of a vendor host, a static file (template, sprite, script) or an oEmbed endpoint whose request URL no such value reaches is reported with a barrier: the URL names it as a literal, starts with an entry of a config object in the same file that names one (an object that nothing merges into or overwrites), or is the href of an SVG <use> element of the page. The app's own API stays reported. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
+    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS; if a URL, window.name or message value reaches the request URL, the attacker picks what is fetched. A response of a vendor host, a static file (template, sprite, script) or an oEmbed endpoint whose request URL no such value reaches is reported with a barrier: the URL names it as a literal, starts with an entry of a config object in the same file that names one (an object only read by member reads, never merged into, passed on or overwritten), or is the href of an SVG <use> element of the page. The app's own API stays reported. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink, unknownRequest, ownRequest],
