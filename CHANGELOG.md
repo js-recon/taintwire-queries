@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.4 - 2026-12-21
+
+### Changed
+
+- Use taintwire 0.2.0-alpha.10. URL confinement checks can follow helpers that return an unchanged parameter or a falsy value.
+
+### Fixed
+
+- Reduce false positives in HTML response, message, storage, navigation, password exposure, and randomness rules by distinguishing confined values and harmless cases.
+- Refine selectors for response reads, message listeners, DOM properties, and dynamically created elements.
+
+### Performance
+
+- Break response, guard, and confinement queries into smaller matches to avoid repeated or broad graph scans.
+
 ## 0.2.3 - 2026-12-13
 
 ### Fixed
