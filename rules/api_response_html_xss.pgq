@@ -1,30 +1,381 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
-import { responseBody } from "../lib/sources.pgq";
-import { htmlSinks, frameworkHtmlSinks, jsExecSinks } from "../lib/sinks.pgq";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
+import { responseBody, urlRead, windowName } from "../lib/sources.pgq";
+import { messageData } from "../lib/postmessage.pgq";
+import { htmlSinks, frameworkHtmlSinks, jsExecSinks, requestUrlSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
-import { exclusions } from "../lib/env.pgq";
+import { exclusions, ieOnlySource } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
+import { pga } from "../lib/pga.pgq";
 
-/** response data reaches an HTML or JavaScript execution sink */
-export const sink: PGSelector = {
-    interceptors,
-    exclusions,
-    from: responseBody,
+// The response reads below go one step at a time, each MATCH one path from one bound node and a new node's filter after
+// the WITH that binds it: as whole patterns, Ladybug matched them over the whole graph (20+ min a query on a large bundle).
+// Joined nodes are label-free where the type may be missing from the graph (a label missing from the graph fails the query).
+/** res.json() / res.text() calls n (method name p) with no argument, and the receiver r. */
+const JSON_TEXT = `MATCH (p:Identifier) WHERE p.name IN ['json', 'text']
+WITH p
+MATCH (n:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(p)
+WITH n, cm, p
+WHERE NOT EXISTS { MATCH (n)${pga.arguments()}() }
+MATCH (cm)${pga.object}(r)
+WITH n, p, r`;
+/** xhr.responseText / xhr.responseXML reads n (property p). */
+const XHR_READ = `MATCH (p:Identifier) WHERE p.name IN ['responseText', 'responseXML']
+WITH p
+MATCH (n:MemberExpression)-[:SON {key: 'property'}]->(p)
+WITH n, p`;
+/** From the binding d of the request object: d.open(method, u), and `where` holds on u. */
+const openCall = (where: string) => `MATCH (d)<-[:REFERS_TO]-(:Identifier)<-[:SON {key: 'object'}]-(cm:MemberExpression)<-[:SON {key: 'callee'}]-(c:CallExpression)
+WITH n, p, cm, c
+MATCH (cm)-[:SON {key: 'property'}]->(cp:Identifier)
+WITH n, p, c, cp
+WHERE cp.name = 'open'
+MATCH (c)-[ca:SON {key: 'arguments'}]->(u)
+WHERE ca.idx = 1
+WITH n, p, u
+WHERE ${where}`;
+/** f is the request: fetch(u) or window/globalThis/self.fetch(u), and `where` holds on its URL u. */
+const fetchOf = (where: string) => `WITH n, p, f
+WHERE f.type = 'CallExpression'
+MATCH (f)-[:SON {key: 'callee'}]->(ff)
+WITH n, p, f, ff
+WHERE ff.name = 'fetch' OR EXISTS { MATCH (ff)-[:SON {key: 'property'}]->(ffp), (ff)-[:SON {key: 'object'}]->(ffo) WHERE ffp.name = 'fetch' AND ffo.name IN ['window', 'globalThis', 'self'] }
+MATCH (f)-[fa:SON {key: 'arguments'}]->(u)
+WHERE fa.idx = 0
+WITH n, p, u
+WHERE ${where}`;
+// The callback names of a request helper's options object: helper({ url, onload(xhr) {...} }).
+const CALLBACKS = pga.list(["onload", "success", "complete", "callback", "done", "load", "onreadystatechange"]);
+/**
+ * Response reads tied to their request: xhr.responseText/responseXML with xhr.open(method, u) on the same binding,
+ * or on a parameter that a call passes that binding to (an IIFE or a resolved call), or on the first parameter of a
+ * request helper's callback next to `url: u` in the same options object,
+ * and res.text()/res.json() where res is `await fetch(u)` (also `yield`, as transpiled async code has it), a name
+ * bound to it, or the first parameter of a `fetch(u).then(...)` callback. `where` filters on u.
+ */
+const linked = (where: string): PGCypher[] => [
+    { query: [
+        `WHERE NOT EXISTS { MATCH (asg)-[s:SON]->(n) WHERE s.key = 'left' AND asg.type = 'AssignmentExpression' }
+MATCH (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(d)
+WITH n, p, d`,
+        ...["MATCH (k:CallExpression)-[:CALLS]->(fn)", "MATCH (k:CallExpression)-[:SON {key: 'callee'}]->(fn)"].map(
+            (callsFn) => `MATCH (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[pi:SON {key: 'params'}]-(fn)
+WITH n, p, pi, fn
+${callsFn}
+WITH n, p, pi, k
+MATCH (k)-[ka:SON {key: 'arguments'}]->(a:Identifier)
+WITH n, p, a, ka, pi
+WHERE ka.idx = pi.idx
+MATCH (a)-[:REFERS_TO]->(d)
+WITH n, p, d`
+        ),
+    ].map((toBinding) => `${XHR_READ}
+${toBinding}
+${openCall(where)}
+WITH DISTINCT n, p
+${pga.ret("p.name")}`).concat(`${XHR_READ}
+MATCH (n)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(pd)<-[:SON {key: 'params', idx: 0}]-(fn)<-[:SON {key: 'value'}]-(op)
+WITH n, p, op
+MATCH (op)-[:SON {key: 'key'}]->(ok)
+WITH n, p, op, ok
+WHERE ok.name IN ${CALLBACKS}
+MATCH (op)<-[:SON {key: 'properties'}]-(obj)
+WITH n, p, obj
+MATCH (obj)-[:SON {key: 'properties'}]->(uop)
+WITH n, p, uop
+MATCH (uop)-[:SON {key: 'key'}]->(uk)
+WITH n, p, uop, uk
+WHERE uk.name = 'url'
+MATCH (uop)-[:SON {key: 'value'}]->(u)
+WITH n, p, u
+WHERE ${where}
+WITH DISTINCT n, p
+${pga.ret("p.name")}`).join("\nUNION\n") },
+    { query: [
+        `MATCH (r)-[:REFERS_TO]->(d)
+WITH n, p, d
+MATCH (d)<-[:SON {key: 'id'}]-(v)
+WITH n, p, v
+MATCH (v)-[:SON {key: 'init'}]->(f)`,
+        `MATCH (r)-[:REFERS_TO]->(d)
+WITH n, p, d
+MATCH (d)<-[:SON {key: 'id'}]-(v)
+WITH n, p, v
+MATCH (v)-[:SON {key: 'init'}]->(i)
+WITH n, p, i
+WHERE i.type IN ['AwaitExpression', 'YieldExpression']
+MATCH (i)-[:SON {key: 'argument'}]->(f)`,
+        `WITH n, p, r
+WHERE r.type IN ['AwaitExpression', 'YieldExpression']
+MATCH (r)-[:SON {key: 'argument'}]->(f)`,
+        `WITH n, p, r
+WHERE r.type = 'Identifier'
+MATCH (r)-[:REFERS_TO]->(d)
+WITH n, p, d
+MATCH (d)<-[:SON {key: 'params', idx: 0}]-(fn)
+WITH n, p, fn
+MATCH (fn)<-[ta:SON {key: 'arguments'}]-(t:CallExpression)
+WHERE ta.idx = 0
+WITH n, p, t
+MATCH (t)-[:SON {key: 'callee'}]->(tm:MemberExpression)-[:SON {key: 'property'}]->(tp:Identifier)
+WITH n, p, tm, tp
+WHERE tp.name = 'then'
+MATCH (tm)-[:SON {key: 'object'}]->(f)`,
+    ].map((toFetch) => `${JSON_TEXT}
+${toFetch}
+${fetchOf(where)}
+WITH DISTINCT n, p
+${pga.ret("p.name")}`).join("\nUNION\n") },
+];
+
+/** Request URLs that a URL, window.name or message value reaches, also as the `url` of an options object. */
+const attackerRequest: PGSelector = {
+    from: [urlRead, windowName, messageData],
     mode: "deep",
     maxHops: 8,
+    cypher: [...requestUrlSinks, { query: `MATCH (op)-[:SON {key: 'key'}]->(k:Identifier), (op)-[:SON {key: 'value'}]->(n) WHERE op.type = 'ObjectProperty' AND k.name = 'url' ${pga.ret("'url'")}` }],
+};
+/** Responses of a request whose URL an attacker value reaches. */
+const attackerResponse: PGSelector = { uses: { req: attackerRequest }, cypher: linked("u.id IN $req") };
+/**
+ * The request URL u names a vendor host or a static file, read off the string literals in u (or, when u is a name, in
+ * its initializer): a literal that starts with a scheme or "//" and a dotted host (an absolute URL: a vendor's host,
+ * as the page's own host is not known here), a literal with a static-file extension (.html, .htm, .svg, .js, .mjs,
+ * .json, .xml, .css, .txt, .tpl, .tmpl, before any query or fragment), or an oEmbed endpoint. A same-origin path
+ * such as "/api/comment" is none of these: the app's own API, the stored XSS case, stays reported.
+ * shortcut: an absolute URL to the page's own host counts as a vendor host; upgrade if the page origin is known.
+ * Label-free and joined by offsets: a TemplateElement label may be missing from the graph.
+ */
+const STATIC = "(?i).*[.](html?|svg|m?js|json|xml|css|txt|tpl|tmpl)([?#].*)?";
+const VENDOR = "(?i)(https?:)?//[a-z0-9-]+([.][a-z0-9-]+)+([/?#].*)?";
+const OEMBED = "(?i).*oembed.*";
+const fixedLiteral = (l: string) => `${l}.type IN ['StringLiteral', 'TemplateElement'] AND (${l}.value =~ '${STATIC}' OR ${l}.value =~ '${VENDOR}' OR ${l}.value =~ '${OEMBED}')`;
+const fixedTarget = `(EXISTS { MATCH (zl) WHERE zl.file = u.file AND zl.startOffset >= u.startOffset AND zl.endOffset <= u.endOffset AND ${fixedLiteral("zl")} }
+  OR EXISTS { MATCH (u)-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zv)-[:SON {key: 'init'}]->(zi), (zl)
+    WHERE zl.file = zi.file AND zl.startOffset >= zi.startOffset AND zl.endOffset <= zi.endOffset AND ${fixedLiteral("zl")} })`;
+/** One row that is always there, so a selector that `uses` this one still runs when it has nothing else. */
+const always = (...uses: string[]): PGCypher => ({
+    query: `MATCH (z:Program) WHERE ${uses.map((u) => `size($${u}) >= 0`).join(" AND ") || "true"} RETURN z.id AS id LIMIT 1`,
+});
+
+// (a) A vendor host or static file named in a config object: `var cfg = { helper: "https://cdn.vendor.example/x.js" }`,
+// and the request URL is `cfg.helper` or starts with it. Each MATCH below goes one step from bound nodes.
+/** Parts of a built value a fixed literal may sit in (call arguments, `+` operands, sequence items), and those values. */
+const INNER = pga.list(["arguments", "left", "right", "expressions"]);
+const BUILT = pga.list(["CallExpression", "BinaryExpression", "SequenceExpression"]);
+/**
+ * Non-computed reads `x.k` of config keys k. A key counts when a config entry `k: <value holding a fixed literal>` (the
+ * literal at most 3 levels deep, in call arguments, `+` operands or sequence items) sits in an object literal that a
+ * variable holds (`var cfg = {...}` or `cfg = {...}`), every reference to that variable is a non-computed member read
+ * `cfg.x` (the declaration and a reassignment to another object literal aside), and every definition of k in the file
+ * is such an entry: no other `k: v` property (an API path, a value from elsewhere) and no `x.k = v` write.
+ * A reference that is not a member read (`cfg[i] = v`, `Object.assign(cfg, opts)`, `{ ...cfg }`, `return cfg`,
+ * `f(cfg)`, `cfg = v`) means the object can change or escape, and where its entries come from then can't be followed
+ * here, so its responses stay reported. An object nested in another one (a store's initial state) or held by a
+ * property (`this.cfg = {...}`) is not taken either.
+ * One scan of the literals; every later step is a MATCH or OPTIONAL MATCH from bound nodes (a node has one parent).
+ */
+const cfgReads: PGSelector = {
     cypher: [
-        ...htmlSinks,
-        ...frameworkHtmlSinks,
-        ...jsExecSinks,
+        { query: `MATCH (zl:StringLiteral) WHERE ${fixedLiteral("zl")}
+WITH zl
+MATCH (zl)<-[e1:SON]-(a1)
+WITH e1.key AS k1, a1
+OPTIONAL MATCH (a1)<-[e2:SON]-(a2)
+WITH k1, a1, e2.key AS k2, a2
+OPTIONAL MATCH (a2)<-[e3:SON]-(a3)
+WITH CASE WHEN k1 = 'value' THEN a1.id
+    WHEN k1 IN ${INNER} AND a1.type IN ${BUILT} AND k2 = 'value' THEN a2.id
+    WHEN k1 IN ${INNER} AND a1.type IN ${BUILT} AND k2 IN ${INNER} AND a2.type IN ${BUILT} AND e3.key = 'value' THEN a3.id END AS opid
+WITH DISTINCT opid WHERE opid IS NOT NULL
+MATCH (op:ObjectProperty) WHERE op.id = opid
+WITH op WHERE op.props CONTAINS '"computed":false'
+MATCH (op)<-[:SON {key: 'properties'}]-(obj)
+WITH op, obj
+MATCH (obj)<-[ho:SON]-(h)
+WITH op, ho, h WHERE (ho.key = 'init' AND h.type = 'VariableDeclarator' AND h.props CONTAINS '"id":{"type":"Identifier"')
+    OR (ho.key = 'right' AND h.type = 'AssignmentExpression' AND h.props CONTAINS '"left":{"type":"Identifier"')
+MATCH (op)-[:SON {key: 'key'}]->(k)
+WITH k, h WHERE k.type = 'Identifier'
+OPTIONAL MATCH (h)-[:SON {key: 'id'}]->(di)
+WITH k, h, di
+OPTIONAL MATCH (h)-[:SON {key: 'left'}]->(hl)
+WITH k, di, hl
+OPTIONAL MATCH (hl)-[:REFERS_TO]->(dr)
+WITH k, di, dr
+OPTIONAL MATCH (di)<-[:REFERS_TO]-(b1)
+WITH k, dr, b1
+OPTIONAL MATCH (dr)<-[:REFERS_TO]-(b2)
+WITH k, b1, b2
+OPTIONAL MATCH (b1)<-[s1:SON]-(p1)
+WITH k, b2, s1, p1
+OPTIONAL MATCH (b2)<-[s2:SON]-(p2)
+WITH k, s1, p1, s2, p2
+OPTIONAL MATCH (p1)-[:SON {key: 'right'}]->(r1)
+WITH k, s1, p1, s2, p2, r1
+OPTIONAL MATCH (p2)-[:SON {key: 'right'}]->(r2)
+WITH k, coalesce(s1.key, s2.key) AS sk, coalesce(p1.type, p2.type) AS pt, coalesce(p1.props, p2.props) AS pp, coalesce(r1.type, r2.type) AS rt
+WITH k, sum(CASE WHEN sk IS NULL OR sk = 'id' OR (sk = 'object' AND pt = 'MemberExpression' AND pp CONTAINS '"computed":false')
+    OR (sk = 'left' AND pt = 'AssignmentExpression' AND rt = 'ObjectExpression') THEN 0 ELSE 1 END) AS escapes
+WITH k, escapes WHERE escapes = 0
+WITH k.file AS file, k.name AS name, count(DISTINCT k) AS nf
+MATCH (x:Identifier) WHERE x.name = name AND x.file = file
+WITH nf, x
+MATCH (x)<-[xs:SON]-(par)
+WITH nf, x, xs.key AS xk, par
+WHERE (xk = 'key' AND par.type = 'ObjectProperty') OR (xk = 'property' AND par.type = 'MemberExpression' AND par.props CONTAINS '"computed":false')
+OPTIONAL MATCH (par)<-[ps:SON]-(pa)
+WITH x, nf, xk, par, sum(CASE WHEN ps.key = 'left' AND pa.type = 'AssignmentExpression' THEN 1 ELSE 0 END) AS w
+WITH x.file AS file, x.name AS name, nf, sum(CASE WHEN xk = 'key' OR w > 0 THEN 1 ELSE 0 END) AS nd, collect(CASE WHEN xk = 'property' AND w = 0 THEN par.id ELSE NULL END) AS reads
+WHERE nd = nf
+UNWIND reads AS r
+WITH r WHERE r IS NOT NULL
+RETURN r AS id` },
+        always(),
     ],
 };
+/** URL values that start with a config read: the read itself, or a `read + ...` chain. */
+const cfgValues: PGSelector = {
+    uses: { cr: cfgReads },
+    cypher: [
+        { query: `MATCH (m:MemberExpression) WHERE m.id IN $cr RETURN m.id AS id` },
+        { query: `MATCH (m:MemberExpression) WHERE m.id IN $cr
+WITH m
+MATCH (m)<-[:SON {key: 'left'}]-(b)
+WITH m, b WHERE b.type = 'BinaryExpression'
+MATCH (e:BinaryExpression) WHERE e.file = m.file AND e.startOffset = m.startOffset AND e.props CONTAINS '"operator":"+"'
+RETURN e.id AS id` },
+        always("cr"),
+    ],
+};
+/** From a declarator or an assignment to a name (bound as h), the binding d. */
+const TO_DECL = {
+    init: "MATCH (h)-[:SON {key: 'id'}]->(d)",
+    right: "MATCH (h)-[:SON {key: 'left'}]->(l)\nWITH l\nMATCH (l)-[:REFERS_TO]->(d)",
+};
+/** Every identifier that refers to binding d. */
+const REFS = "WITH d\nMATCH (d)<-[:REFERS_TO]-(u)\nRETURN u.id AS id";
+/** Request URL candidates of shape (a): the values, and the names whose initializer or assigned value is one: `var url = cfg.api + "/vote"`. */
+const cfgUrls: PGSelector = {
+    uses: { v: cfgValues },
+    cypher: [
+        ...["MemberExpression", "BinaryExpression"].flatMap((t) => [
+            { query: `MATCH (e:${t}) WHERE e.id IN $v RETURN e.id AS id` },
+            { query: `MATCH (e:${t}) WHERE e.id IN $v\nWITH e\nMATCH (e)<-[:SON {key: 'init'}]-(h)\nWITH h\n${TO_DECL.init}\n${REFS}` },
+            { query: `MATCH (e:${t}) WHERE e.id IN $v\nWITH e\nMATCH (e)<-[:SON {key: 'right'}]-(h)\nWITH h WHERE h.type = 'AssignmentExpression'\n${TO_DECL.right}\n${REFS}` },
+        ]),
+        always("v"),
+    ],
+};
+
+// (b) An SVG sprite: the request URL is read from the href / xlink:href attribute of a <use> element of the page
+// (`uses = document.getElementsByTagName("use")`, `uses[i].getAttribute("href")`), with nothing appended.
+/** The variables that an initializer or an assignment sets to the page's <use> elements. */
+const useLists: PGSelector = {
+    cypher: [
+        { query: `MATCH (f:Identifier) WHERE f.name IN ['getElementsByTagName', 'querySelectorAll']
+WITH f
+MATCH (c:CallExpression)-[:SON {key: 'callee'}]->(:MemberExpression)-[:SON {key: 'property'}]->(f)
+WITH c, f
+MATCH (c)-[a:SON {key: 'arguments'}]->(s)
+WITH c, f, a, s WHERE a.idx = 0 AND (s.value = 'use' OR (f.name = 'querySelectorAll' AND s.value =~ '(?i)([^,]*[ >])?use'))
+MATCH (c)<-[cs:SON]-(h)
+WITH cs.key AS ck, h
+OPTIONAL MATCH (h)-[:SON {key: 'id'}]->(di)
+WITH ck, h, di
+OPTIONAL MATCH (h)-[:SON {key: 'left'}]->(hl)
+WITH ck, h, di, hl
+OPTIONAL MATCH (hl)-[:REFERS_TO]->(dr)
+WITH CASE WHEN ck = 'init' AND h.type = 'VariableDeclarator' THEN di.id WHEN ck = 'right' AND h.type = 'AssignmentExpression' THEN dr.id END AS id
+WITH DISTINCT id WHERE id IS NOT NULL
+RETURN id` },
+        always(),
+    ],
+};
+/** `list[i].getAttribute("href" | "xlink:href")` and `list[i].getAttributeNS(ns, "href")` on such a list. */
+const useHrefs: PGSelector = {
+    uses: { ul: useLists },
+    cypher: [
+        { query: `MATCH (p:Identifier) WHERE p.name IN ['getAttribute', 'getAttributeNS']
+WITH p
+MATCH (c:CallExpression)-[:SON {key: 'callee'}]->(cm:MemberExpression)-[:SON {key: 'property'}]->(p)
+WITH c, cm, p
+MATCH (c)-[ca:SON {key: 'arguments'}]->(an)
+WITH c, cm, p, ca, an WHERE ((p.name = 'getAttribute' AND ca.idx = 0) OR (p.name = 'getAttributeNS' AND ca.idx = 1)) AND an.value IN ['href', 'xlink:href']
+MATCH (cm)-[:SON {key: 'object'}]->(el)
+WITH c, el WHERE el.type = 'MemberExpression' AND el.props CONTAINS '"computed":true'
+MATCH (el)-[:SON {key: 'object'}]->(g)
+WITH c, g
+MATCH (g)-[:REFERS_TO]->(gd)
+WITH c, gd WHERE gd.id IN $ul
+RETURN DISTINCT c.id AS id` },
+        always("ul"),
+    ],
+};
+/** Initializers and assignments whose value holds such a read and appends nothing to it (no `+`, no template literal). */
+const spriteHolders: PGSelector = {
+    uses: { hr: useHrefs },
+    cypher: ["VariableDeclarator", "AssignmentExpression"].map((t) => ({
+        query: `MATCH (c:CallExpression) WHERE c.id IN $hr
+WITH c
+MATCH (h:${t}) WHERE h.file = c.file AND h.startOffset < c.startOffset AND h.endOffset >= c.endOffset
+WITH c, h
+MATCH (h)-[hs:SON]->(hv)
+WITH c, h, hv, hs WHERE hs.key IN ['init', 'right'] AND hv.startOffset <= c.startOffset AND hv.endOffset >= c.endOffset
+OPTIONAL MATCH (zb) WHERE zb.file = hv.file AND zb.startOffset >= hv.startOffset AND zb.endOffset <= hv.endOffset AND ((zb.type = 'BinaryExpression' AND zb.props CONTAINS '"operator":"+"') OR zb.type = 'TemplateLiteral')
+WITH h, count(zb) AS nb
+WHERE nb = 0
+RETURN DISTINCT h.id AS id`,
+    })).concat(always("hr")),
+};
+/** Request URL candidates of shape (b): the names such an initializer or assignment sets. */
+const spriteUrls: PGSelector = {
+    uses: { v: spriteHolders },
+    cypher: [
+        { query: `MATCH (h:VariableDeclarator) WHERE h.id IN $v\nWITH h\n${TO_DECL.init}\n${REFS}` },
+        { query: `MATCH (h:AssignmentExpression) WHERE h.id IN $v\nWITH h\n${TO_DECL.right}\n${REFS}` },
+        always("v"),
+    ],
+};
+
+/** Tied to a request for a vendor host or static file: a literal (fixedTarget), a config entry (a) or a <use> href (b). */
+const vendorTarget = `(u.id IN $cfg OR u.id IN $sprite OR ${fixedTarget})`;
+/** Responses tied to a request for a vendor host or a static file. */
+const vendorResponse: PGSelector = { uses: { cfg: cfgUrls, sprite: spriteUrls }, cypher: linked(vendorTarget) };
+/** The same, plus one row that is always there, so a selector that `uses` it still runs when it has no response. */
+const vendorIds: PGSelector = { uses: { cfg: cfgUrls, sprite: spriteUrls }, cypher: [...linked(vendorTarget), always("cfg", "sprite")] };
+/** Every other response read: of the app's own API, or not tied to a request (an xhr passed in, this.xhr). */
+const otherResponse: PGSelector = {
+    uses: { resp: responseBody, tied: vendorIds },
+    cypher: { query: `MATCH (n) WHERE n.id IN $resp AND NOT n.id IN $tied ${pga.ret("'response'")}` },
+};
+
+/** A response of a vendor host or static file that no URL, window.name or message value reaches (attackerResponse comes first). */
+const fixedRequest: PGCypher = {
+    query: `MATCH (s) WHERE s.id = $source
+RETURN s.id AS id, 'request' AS kind, 'a vendor host or static file, and the request URL is not built from a URL, window.name or message value' AS text, '${REASON.request}' AS barrier, ${pga.loc("s")}`,
+};
+
+const sinks = [...htmlSinks, ...frameworkHtmlSinks, ...jsExecSinks];
+const flow = (from: PGSelector, extra: PGCypher[] = []): PGSelector => ({
+    interceptors: [...interceptors, ...extra], exclusions: [...exclusions, ieOnlySource], from, mode: "deep", maxHops: 8, cypher: sinks,
+});
+
+/**
+ * response data reaches an HTML or JavaScript execution sink. A sink is reported once, by the first selector that
+ * reaches it: a response whose request URL an attacker value reaches, then the app's own API and responses whose
+ * request is not known, and last a response of a vendor host or static file no attacker value reaches, with a barrier.
+ */
+export const sink: PGSelector = flow(attackerResponse);
+export const unknownRequest: PGSelector = flow(otherResponse);
+export const ownRequest: PGSelector = flow(vendorResponse, [fixedRequest]);
 
 export default {
     id: "api_response_html_xss",
     name: `Stored XSS: HTTP response data reaches an HTML or JavaScript execution sink`,
     severity: "medium",
     message: `response data reaches an HTML or JavaScript execution sink`,
-    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
+    description: `Taint flow from an HTTP response body (await response.json() / response.text(), XMLHttpRequest.responseText/responseXML) into an HTML sink (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML, jQuery .html()/$(), dangerouslySetInnerHTML, v-html, DOMParser, Angular bypassSecurityTrust*) or a JavaScript execution sink. If the API returns user-supplied content (comments, profiles, messages), this is stored XSS; if a URL, window.name or message value reaches the request URL, the attacker picks what is fetched. A response of a vendor host, a static file (template, sprite, script) or an oEmbed endpoint whose request URL no such value reaches is reported with a barrier: the URL names it as a literal, starts with an entry of a config object in the same file that names one (an object only read by member reads, never merged into, passed on or overwritten), or is the href of an SVG <use> element of the page. The app's own API stays reported. Values passed through promise .then() callbacks or framework state are not followed; await is.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
-    return: [sink],
+    return: [sink, unknownRequest, ownRequest],
 } satisfies PGRule;

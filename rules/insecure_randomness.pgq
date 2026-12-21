@@ -1,18 +1,30 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { pga } from "../lib/pga.pgq";
 import { mathRandom } from "../lib/sources.pgq";
 import { annotationInterceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
 
 // Only a name that says the value is a secret: an id, a sample rate or a storage probe made with Math.random() is harmless.
 const secret = "(?i).*(token|sess|sid|nonce|csrf|xsrf|auth|secret|otp|state|key|pass|salt|verifier).*";
+// A cookie's name is the text before its first "=": "info=sid=" + v sets the cookie "info", whose value only holds "sid=".
+const secretCookie = "(?i)[^=]*(token|sess|sid|nonce|csrf|xsrf|auth|secret|otp|state|key|pass|salt|verifier)[^=]*(=.*)?";
+// A name that says the value is an analytics or tracking id.
+const TRACKING = "(?i).*(tracking|analytics|telemetry|visitor).*";
+/** The storage key or cookie name says tracking/analytics/telemetry/visitor: an id that correlates visits, not a credential. */
+const trackingName: PGCypher = {
+    query: `MATCH (zk) WHERE zk.id = $sink
+  AND (EXISTS { MATCH (zc:CallExpression)-[za:SON {key: 'arguments'}]->(zk), (zc)-[zb:SON {key: 'arguments'}]->(zn:StringLiteral) WHERE za.idx = 1 AND zb.idx = 0 AND zn.value =~ '${TRACKING}' }
+    OR ${pga.leads("zk", TRACKING)})
+RETURN zk.id AS id, 'name' AS kind, 'an analytics or tracking id' AS text, '${REASON.tracking}' AS barrier, ${pga.loc("zk")}`,
+};
 const named = (k: string) => `(coalesce(${k}.name, ${k}.value) =~ '${secret}')`;
 // The standard Idempotency-Key header identifies retries of a request.
 const secretHeader = (k: string) => `${named(k)} AND lower(coalesce(${k}.name, ${k}.value)) <> 'idempotency-key'`;
 
 /** Math.random()-derived value stored or sent as a token */
 export const sink: PGSelector = {
-    interceptors: annotationInterceptors,
+    interceptors: [...annotationInterceptors, trackingName],
     exclusions,
     from: mathRandom,
     mode: "deep",
@@ -20,7 +32,7 @@ export const sink: PGSelector = {
     cypher: [
         // document.cookie = "token=" + v
         { query: `MATCH (a:AssignmentExpression)${pga.left}(l:MemberExpression)${pga.property}(p:Identifier), (l)${pga.object}(o:Identifier), (a)${pga.right}(n)
-WHERE p.name = 'cookie' AND o.name = 'document' AND NOT n.type IN ${pga.literalsNoRegExp} AND ${pga.leads("n", secret)}
+WHERE p.name = 'cookie' AND o.name = 'document' AND NOT n.type IN ${pga.literalsNoRegExp} AND ${pga.leads("n", secretCookie)}
 ${pga.ret("'cookie'")}` },
         // localStorage.setItem("csrf", v)
         { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n), (c)${pga.arguments("a0")}(k), (cm)${pga.object}(o)
@@ -48,7 +60,7 @@ export default {
     name: `Insecure randomness: Math.random() value stored or sent under a secret's name`,
     severity: "low",
     message: `Math.random()-derived value stored or sent as a token`,
-    description: `Taint flow from Math.random() into a cookie, a localStorage/sessionStorage.setItem() key or a request header whose name says it holds a secret (token, session, sid, nonce, csrf/xsrf, auth, secret, otp, state, key, pass, salt, verifier). Math.random() is predictable, so a session id, CSRF token or nonce generated with it can be guessed. Use crypto.getRandomValues() or crypto.randomUUID(). Ids, sample rates and storage probes under other names are not reported.`,
+    description: `Taint flow from Math.random() into a cookie, a localStorage/sessionStorage.setItem() key or a request header whose name says it holds a secret (token, session, sid, nonce, csrf/xsrf, auth, secret, otp, state, key, pass, salt, verifier). Math.random() is predictable, so a session id, CSRF token or nonce generated with it can be guessed. Use crypto.getRandomValues() or crypto.randomUUID(). Ids, sample rates and storage probes under other names are not reported, and an id whose name says tracking, analytics, telemetry or visitor is reported as suppressed.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],

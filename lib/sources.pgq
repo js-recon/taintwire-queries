@@ -94,8 +94,10 @@ ${pga.ret("'name'")}` },
 };
 
 // jQuery .text() reads a DOM selection. For a mutable binding, every use
-// must be a member receiver to rule out replacing the selection.
-const jqueryFactory = (callee: string) => `${callee}.name IN ['$', 'jQuery'] AND ${pga.isGlobal(callee)}`;
+// must be a member receiver to rule out replacing the selection. The factory is the global $ / jQuery, or a parameter
+// of that name (`jQuery(function ($) { ... })`, `(function ($) { ... })(jQuery)`).
+const jqueryFactory = (callee: string) => `${callee}.name IN ['$', 'jQuery'] AND (${pga.isGlobal(callee)}
+    OR EXISTS { MATCH (${callee})-[:REFERS_TO]->(${callee}d)<-[:SON {key: 'params'}]-(${callee}f) })`;
 const jqueryBinding = (receiver: string) => `(${receiver})${pga.refersTo}(binding:Identifier)<-[:SON {key: 'id'}]-(decl:VariableDeclarator)<-[:SON {key: 'declarations'}]-(statement:VariableDeclaration),
     (decl)${pga.init}${pga.call("init", "jqName")}`;
 const stableJqueryBinding = `${jqueryFactory("jqName")} AND (statement.props CONTAINS '"kind":"const"' OR NOT EXISTS {
@@ -103,12 +105,32 @@ const stableJqueryBinding = `${jqueryFactory("jqName")} AND (statement.props CON
     WHERE NOT EXISTS { MATCH (:MemberExpression)${pga.object}(other) }
   })`;
 
+// jQuery traversal methods: a fetch Response has none of them, so .text() on their result reads DOM text.
+const TRAVERSAL = pga.list(["next", "prev", "parent", "parents", "closest", "children", "siblings", "eq", "first", "last", "contents"]);
+/**
+ * The receiver of .text() is a DOM selection, whatever the jQuery function is called: a traversal call (`t(this).next()`),
+ * `.find("<selector>")` (not an array's .find(fn)), or a call on an id or class selector string
+ * (`(0, jq.default)("#title")`), which no request takes as its URL. Joined nodes are label-free: a label missing from
+ * the graph fails the query.
+ */
+const domSelection = (r: string) => `(EXISTS { MATCH (${r})-[:SON {key: 'callee'}]->(zm)-[:SON {key: 'property'}]->(zp) WHERE ${r}.type = 'CallExpression' AND zm.type = 'MemberExpression' AND zp.name IN ${TRAVERSAL} }
+  OR EXISTS { MATCH (${r})-[:SON {key: 'callee'}]->(zm)-[:SON {key: 'property'}]->(zp), (${r})-[za:SON {key: 'arguments'}]->(zl)
+    WHERE ${r}.type = 'CallExpression' AND zm.type = 'MemberExpression' AND zp.name = 'find' AND za.idx = 0 AND zl.type = 'StringLiteral' }
+  OR EXISTS { MATCH (${r})-[za:SON {key: 'arguments'}]->(zl) WHERE ${r}.type = 'CallExpression' AND za.idx = 0 AND zl.type = 'StringLiteral' AND zl.value =~ '[#.][A-Za-z_][-A-Za-z0-9_]*' })`;
+
 /** A response body: res.json()/res.text() and xhr.responseText/responseXML reads. */
 export const responseBody: PGSelector = {
     cypher: [
-        { query: `MATCH ${pga.methodCall()}, (cm)${pga.object}(receiver)
-WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (c)${pga.arguments()}() }
-  AND (p.name <> 'text' OR (
+        // One step at a time from the method names, each filter after the WITH: as one pattern, Ladybug matched every
+        // method call in the graph first.
+        { query: `MATCH (p:Identifier) WHERE p.name IN ['json', 'text']
+WITH p
+MATCH (c:CallExpression)${pga.callee}(cm:MemberExpression)${pga.property}(p)
+WITH c, cm, p
+WHERE NOT EXISTS { MATCH (c)${pga.arguments()}() }
+MATCH (cm)${pga.object}(receiver)
+WITH c, p, receiver
+WHERE (p.name <> 'text' OR (
     NOT EXISTS { MATCH (receiver)${pga.callee}(jqName:Identifier)
       WHERE receiver.type = 'CallExpression' AND ${jqueryFactory("jqName")} }
     AND NOT EXISTS { MATCH ${jqueryBinding("receiver")} WHERE ${stableJqueryBinding} }
@@ -117,6 +139,7 @@ WHERE p.name IN ['json', 'text'] AND NOT EXISTS { MATCH (c)${pga.arguments()}() 
         (finder)${pga.object}(selection:Identifier), ${jqueryBinding("selection")}
       WHERE receiver.type = 'CallExpression' AND method.name = 'find' AND ${stableJqueryBinding}
     }
+    AND NOT ${domSelection("receiver")}
   ))
 ${pga.ret("p.name", "c")}` },
         { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier)

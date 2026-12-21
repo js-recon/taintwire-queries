@@ -1,0 +1,1 @@
+["check: contains \"m.example.com\"", "choice: picks between fixed values [barrier]", "gate: must be true", "ternary: must be false"]

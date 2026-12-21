@@ -26,6 +26,11 @@ export const WHY = {
     origin: "the value lands after a fixed origin",
     selector: "a jQuery selector that does not start with <, not parsed as HTML on jQuery >= 1.9",
     sink: "the sink API confines the value (same-origin pushState/replaceState, or a pinned postMessage target)",
+    css: "the value is the text of a <style> element: CSS (a weaker CSS-injection bug), never parsed as HTML or run as script",
+    image: "the value is the src of an image: the browser only fetches an image, no script runs and nothing navigates",
+    attribute: "the computed attribute name always holds a fixed -, so it is no href, src, action, formaction or srcdoc",
+    header: "the value goes into a fixed language or locale request header, which changes no request semantics, and fetch/XHR reject CR/LF in it",
+    base: "the value is only the base of new URL(<fixed name>, base): the result keeps that origin and the fixed file name, the page URL picks at most its directory",
 } as const;
 export type Kind = keyof typeof WHY;
 
@@ -37,6 +42,11 @@ export const RESOURCE: Kind[] = ["fragment"];
 export const REQUEST: Kind[] = ["query", "fragment"];
 export const SELECTOR: Kind[] = ["selector"];
 export const SINK: Kind[] = ["sink"];
+export const CSS: Kind[] = ["css"];
+export const IMAGE: Kind[] = ["image"];
+export const HEADER: Kind[] = ["header"];
+export const ATTRIBUTE: Kind[] = ["attribute"];
+export const BASE: Kind[] = ["base"];
 export const NONE: Kind[] = [];
 
 /** The reason when the Cypher expression `kind` is one of `kinds`, else NULL. Equality, not IN: see oneOf. */
@@ -92,4 +102,24 @@ export const REASON = {
     regex: "every regex metacharacter is escaped before the regex sink",
     fixed: "only fixed alternatives are captured",
     allowlist: "the value is replaced unless it is a key of a fixed table or equals a fixed value",
+    selfMatch: "the value is only the subject of the regex, assigned to the pattern variable after the pattern is built",
+    ownTable: "the key picks a callback this code stored under a random id, or an inherited Object.prototype method",
+    detached: "the element belongs to a separate document made by createHTMLDocument, so its href navigates nothing",
+    request: "fixed vendor or static-file request URL: the response comes from a vendor host, a static file or an oEmbed endpoint, and no URL, window.name or message value reaches its URL",
+    recaptcha: "vendor reCAPTCHA VM: the sink is in the reCAPTCHA client, whose obfuscated dispatch runs over its own tables",
+    gate: "hygiene only: a client-side password gate stores the password it compares the input with, which the bundle already holds",
+    console: "hygiene only: logged to the local browser console, nothing is sent or stored",
+    loginToken: "hygiene only: the stored value is a token field of the response, not the password",
+    tracking: "the name says it is an analytics or tracking id that correlates visits, not a credential",
+    pageUrl: "the page URL as a url field, posted to a fixed origin: that origin learns the page address, and nothing goes to an attacker frame",
+    pageUrlNoHash: "the page URL without its fragment as a url field: the receiver learns the address that a frame also gets as its referrer",
+    frameName: "the frame posts its own window.name to window.parent, which named the frame, so the parent gets back its own value",
+    settingKey: "the key names a tracking, attribution, debug, log-level or version setting, not a credential; a read of it into an HTML or script sink is reported by stored_dom_xss",
+    analyticsHeader: "the value goes into a fixed analytics or referrer request header, which the server only records, and fetch/XHR reject CR/LF in it",
+    fixedChoice: "the check only picks between values the code fixes, so a bypass switches to another fixed value and grants nothing",
+    parseOnlyTested: "the parsed value is dropped or only tested for truthiness, a validity check: no parsed field reaches the page",
+    stringifyClone: "the parsed text is the output of JSON.stringify, a deep copy: the value is encoded as JSON, so it can add no keys",
+    lookupKey: "the value only picks which stored item is read (getItem key): the parsed text is what the app stored, not the value",
+    styleRestore: "the value is the earlier inline style of the same element, read and written back to the same property",
+    calledClobber: "the clobbered value is called on the way: a DOM element or collection is not a function, so the call throws before the sink",
 } as const;

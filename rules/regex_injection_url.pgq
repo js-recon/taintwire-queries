@@ -1,8 +1,9 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
 
 // String members: a receiver whose binding is also read with any other member (t.options, t.push) is an object with
 // its own match(), such as a router, not a string.
@@ -13,9 +14,36 @@ const STRING_MEMBERS = pga.list(["length", "at", "charAt", "charCodeAt", "codePo
 const objectReceiver = (o: string) => `EXISTS { MATCH (${o})-[:REFERS_TO]->(zd)<-[:REFERS_TO]-(zr:Identifier)<-[:SON {key: 'object'}]-(zm:MemberExpression)-[:SON {key: 'property'}]->(zp:Identifier)
     WHERE zm.props CONTAINS '"computed":false' AND NOT zp.name IN ${STRING_MEMBERS} }`;
 
+/**
+ * The value reaches the pattern only through the result of matching with that same regex, assigned back to the
+ * pattern's variable: t = new RegExp("[?&]" + t + "=").exec(location.search), or c = url.match(c). The pattern was
+ * built before the match ran, and the URL is only the subject. The match call m (a .exec/.test/... on the sink's
+ * RegExp, or the sink's own .match) is on $path, and every $path node after m stays in the function that holds the
+ * sink: a match result that leaves it (returned, then passed back in: get(get("k"))) is a real pattern.
+ * shortcut: a loop in that function that feeds the match result into the next pattern is hidden too; none seen so far.
+ */
+const FUNCTIONS = pga.list(["FunctionExpression", "ArrowFunctionExpression", "FunctionDeclaration", "ObjectMethod", "ClassMethod", "ClassPrivateMethod"]);
+const selfMatchRow = (match: string) => `MATCH (k) WHERE k.id = $sink
+${match}
+MATCH (fn) WHERE fn.type IN ${FUNCTIONS} AND fn.file = k.file AND fn.startOffset <= k.startOffset AND fn.endOffset >= k.endOffset
+WITH x, fn ORDER BY fn.startOffset DESC LIMIT 1
+OPTIONAL MATCH (z) WHERE z.id IN $path AND list_position($path, z.id) > list_position($path, x.id)
+  AND NOT (z.file = fn.file AND z.startOffset >= fn.startOffset AND z.endOffset <= fn.endOffset)
+WITH x, count(z) AS outside
+WHERE outside = 0
+RETURN x.id AS id, 'subject' AS kind, 'matched with the regex built from it' AS text, '${REASON.selfMatch}' AS barrier, ${pga.loc("x")}`;
+const selfMatch: PGCypher = {
+    query: [
+        `MATCH (x)-[:SON {key: 'callee'}]->(m)-[:SON {key: 'object'}]->(c)-[a:SON {key: 'arguments'}]->(k)
+WHERE a.idx = 0 AND x.id IN $path AND x.type = 'CallExpression' AND m.type = 'MemberExpression' AND c.type IN ['CallExpression', 'NewExpression']`,
+        `MATCH (x)-[a:SON {key: 'arguments'}]->(k)
+WHERE a.idx = 0 AND x.id IN $path AND x.type = 'CallExpression'`,
+    ].map(selfMatchRow).join("\nUNION\n"),
+};
+
 /** URL-derived value compiled as a regular expression */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, selfMatch],
     exclusions,
     from: [urlRead, windowName],
     mode: "deep",
@@ -31,7 +59,9 @@ ${pga.ret("f.name")}` },
         { query: `MATCH ${pga.methodCall()}, (c)${pga.arguments("a")}(n), (cm)${pga.object}(o)
 WHERE p.name IN ['match', 'matchAll', 'search'] AND a.idx = 0 AND NOT n.type IN ${pga.literals}
   AND NOT EXISTS { MATCH (c)-[za:SON {key: 'arguments'}]->() WHERE za.idx >= 1 }
-  AND o.type <> 'ThisExpression' AND NOT lower(coalesce(o.name, '')) =~ '.*(router|matcher).*'
+  AND o.type <> 'ThisExpression'
+  AND NOT (o.type = 'NewExpression' AND NOT EXISTS { MATCH (o)-[:SON {key: 'callee'}]->(zs:Identifier) WHERE zs.name = 'String' })
+  AND NOT lower(coalesce(o.name, '')) =~ '.*(router|matcher).*'
   AND NOT EXISTS { MATCH (o)-[:SON {key: 'property'}]->(zq) WHERE lower(zq.name) =~ '.*(router|matcher).*' }
   AND NOT ${objectReceiver("o")}
 ${pga.ret("p.name")}` },
@@ -43,7 +73,7 @@ export default {
     name: `Regular expression injection / ReDoS: URL or window.name value used as a pattern`,
     severity: "low",
     message: `URL-derived value compiled as a regular expression`,
-    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into a regular expression pattern: RegExp()/new RegExp(), or String.prototype.match/matchAll/search (which compile a string argument as a RegExp; same-named methods that take more than one argument, belong to this or a router/matcher object, or are called on a binding that is also used with non-string members (an object with its own match()) are left out). An attacker-chosen pattern can hang the page (ReDoS) or change what a filter matches.`,
+    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into a regular expression pattern: RegExp()/new RegExp(), or String.prototype.match/matchAll/search (which compile a string argument as a RegExp; same-named methods that take more than one argument, belong to this or a router/matcher object, or are called on a binding that is also used with non-string members or on a new object (an object with its own match(), such as a glob matcher) are left out). A pattern variable assigned the result of matching with its own regex (t = new RegExp("[?&]" + t + "=").exec(location.search)) is reported with a barrier: the URL is only the subject. An attacker-chosen pattern can hang the page (ReDoS) or change what a filter matches.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],

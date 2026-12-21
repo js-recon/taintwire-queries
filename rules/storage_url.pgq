@@ -1,14 +1,35 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlReadNoHref, wholeUrlRead } from "../lib/sources.pgq";
 import { storageSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
-import { NONE } from "../lib/barriers.pgq";
+import { NONE, REASON } from "../lib/barriers.pgq";
+import { pga } from "../lib/pga.pgq";
+
+// A key that names a tracking, attribution, debug, log-level or version setting, not a credential or markup: the word
+// starts the key or follows a non-letter ("app_version", "log-level"), or is capitalized ("appDebug"), and ends the key
+// or is followed by a non-lowercase character ("conversion" is not "version").
+const SETTING = "((.*[^A-Za-z])?(affiliate|attribution|utm|campaign|tracking|analytics|log_?level|loglevel|debug|version)|.*(Affiliate|Attribution|Utm|Campaign|Tracking|Analytics|LogLevel|Debug|Version))([^a-z].*)?";
+const CREDENTIAL = "(?i).*(token|auth|sess|secret|pass|jwt|key).*";
+/** The key or cookie name (the text before the first "=") names a setting and no credential. */
+const settingName = (v: string) => `(${v} =~ '${SETTING}' AND NOT ${v} =~ '${CREDENTIAL}')`;
+/**
+ * The storage key (setItem("k", v), Cookies.set("k", v)) or the cookie name (the text before "=" in the string the
+ * cookie text starts with, also through "k=".concat(v) or a template) names such a setting and no credential. A read of it back into an HTML or script sink is
+ * reported by stored_dom_xss.
+ */
+const settingKey: PGCypher = {
+    query: `MATCH (zk) WHERE zk.id = $sink
+  AND (EXISTS { MATCH (zc:CallExpression)-[za:SON {key: 'arguments'}]->(zk), (zc)-[zb:SON {key: 'arguments'}]->(zn:StringLiteral) WHERE za.idx = 1 AND zb.idx = 0 AND ${settingName("zn.value")} }
+    OR EXISTS { MATCH (zl:StringLiteral) WHERE zl.file = zk.file AND zl.startOffset = zk.startOffset AND ${settingName("regexp_extract(zl.value, '^([^=]*)', 1)")} }
+    OR EXISTS { MATCH (zk)-[zq:SON {key: 'quasis'}]->(ze) WHERE zq.idx = 0 AND ${settingName("regexp_extract(ze.value, '^([^=]*)', 1)")} })
+RETURN zk.id AS id, 'key' AS kind, 'a tracking, debug, log-level or version key' AS text, '${REASON.settingKey}' AS barrier, ${pga.loc("zk")}`,
+};
 
 /** URL-derived value written to a cookie or web storage */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, settingKey],
     exclusions,
     confinements: confinements(NONE),
     from: urlReadNoHref,
@@ -19,7 +40,7 @@ export const sink: PGSelector = {
 
 /** The whole page URL written raw to a cookie: its query can carry `;` (cookie attributes) and is often reflected later. */
 export const wholeUrlCookie: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, settingKey],
     exclusions,
     from: wholeUrlRead,
     mode: "deep",
@@ -32,7 +53,7 @@ export default {
     name: `Storage manipulation: URL value written to a cookie or web storage`,
     severity: "low",
     message: `URL-derived value written to a cookie or web storage`,
-    description: `Taint flow from location.hash/search or document.URL/documentURI/referrer/baseURI into document.cookie or localStorage/sessionStorage.setItem. The whole page URL (location, location.href) counts only when it reaches document.cookie unencoded: its query can add cookie attributes with ';' and is often reflected later. Storing it in web storage (return-to after login) is common and benign.`,
+    description: `Taint flow from location.hash/search or document.URL/documentURI/referrer/baseURI into document.cookie or localStorage/sessionStorage.setItem. The whole page URL (location, location.href) counts only when it reaches document.cookie unencoded: its query can add cookie attributes with ';' and is often reflected later. Storing it in web storage (return-to after login) is common and benign. A key or cookie name that says tracking, attribution, affiliate, campaign, analytics, log level, debug or version is reported as suppressed.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink, wholeUrlCookie],

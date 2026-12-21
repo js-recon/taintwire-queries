@@ -1,4 +1,4 @@
-// Svelte hydration claim_element (www.baros.com.ru index.25b3ba83.js): server-rendered nodes, no parsed markup.
+// Svelte hydration claim_element (minified production bundle): server-rendered nodes, no parsed markup.
 function children(element) { return Array.from(element.childNodes); }
 function claim_node(nodes, predicate, processNode, createNode) {
     for (let i = 0; i < nodes.length; i++) {

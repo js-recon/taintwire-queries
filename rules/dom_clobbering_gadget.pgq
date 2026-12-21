@@ -1,13 +1,32 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { clobberable } from "../lib/sources.pgq";
 import { scriptSinks, htmlSinks, navigationSinks, linkSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { imageConfinements } from "../lib/confinements.pgq";
+import { IMAGE, REASON } from "../lib/barriers.pgq";
+import { pga } from "../lib/pga.pgq";
+
+/**
+ * The flow calls the clobberable value itself: `(function ($) { $(el).attr("src", ...) })(window.AltLib || lib)`. A
+ * clobbered global is an element or collection, never a function, so that call throws before the sink. Only a call of
+ * the bare name (or of the read itself): a method such as cfg.toString() exists on an element and is a real gadget.
+ */
+const calledClobber: PGCypher = {
+    query: `MATCH (zx) WHERE zx.id IN $path
+WITH zx
+WHERE zx.type = 'Identifier' OR zx.id = $source
+MATCH (zc)-[:SON {key: 'callee'}]->(zx)
+WITH zc
+WHERE zc.type IN ['CallExpression', 'NewExpression'] AND zc.id IN $path
+RETURN DISTINCT zc.id AS id, 'called' AS kind, 'the clobberable value is called' AS text, '${REASON.calledClobber}' AS barrier, ${pga.loc("zc")}`,
+};
 
 /** clobberable global reaches a script, HTML or navigation sink */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, calledClobber],
     exclusions,
+    confinements: imageConfinements(IMAGE),
     from: clobberable,
     mode: "deep",
     maxHops: 8,
@@ -24,7 +43,7 @@ export default {
     name: `DOM clobbering gadget: optional window/document property reaches a script, HTML or navigation sink`,
     severity: "medium",
     message: `clobberable global reaches a script, HTML or navigation sink`,
-    description: `Taint flow from a read of a non-standard window/document property with a fallback (window.CONFIG || {}, document.x ?? default) into a script sink (script src/text, Worker, import(), importScripts), an HTML sink, or a navigation/URL sink. Injected HTML that is otherwise harmless (for example a sanitized <a id=CONFIG> or <form name=...>) can define that property through named element access and take over the value.`,
+    description: `Taint flow from a read of a non-standard window/document property with a fallback (window.CONFIG || {}, document.x ?? default) into a script sink (script src/text, Worker, import(), importScripts), an HTML sink, or a navigation/URL sink. Injected HTML that is otherwise harmless (for example a sanitized <a id=CONFIG> or <form name=...>) can define that property through named element access and take over the value. A flow that calls the value itself (a DOM library passed into a plugin wrapper) is reported as suppressed: an element can't be called.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],

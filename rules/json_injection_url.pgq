@@ -3,6 +3,7 @@ import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
 import type { PGCypher } from "@js-recon/taintwire";
 
 /**
@@ -17,9 +18,53 @@ WHERE a.idx = 1 AND mp.name IN ['replace', 'replaceAll'] AND c.id IN $path
 RETURN c.id AS id, 'position' AS kind, 'the raw page URL put into a JSON template' AS text, ${pga.loc("c")}`,
 };
 
+/**
+ * JSON.parse(v) whose result is dropped (a statement of its own) or only tested (if (JSON.parse(v)), c ? :, or an
+ * operand of && / || that is such a test): a validity check, no parsed field reaches the page.
+ */
+const parseOnlyTested: PGCypher = {
+    query: `MATCH (zc:CallExpression)-[za:SON {key: 'arguments'}]->(zk) WHERE zk.id = $sink AND za.idx = 0
+MATCH (zp)-[zs:SON]->(zc)
+WHERE (zp.type = 'ExpressionStatement' AND zs.key = 'expression')
+  OR (zp.type IN ['IfStatement', 'ConditionalExpression', 'WhileStatement'] AND zs.key = 'test')
+  OR (zp.type = 'LogicalExpression' AND EXISTS { MATCH (zq)-[zt:SON {key: 'test'}]->(zp) WHERE zq.type IN ['IfStatement', 'ConditionalExpression', 'WhileStatement'] })
+RETURN zc.id AS id, 'parse' AS kind, 'the parsed value is only tested or dropped' AS text, '${REASON.parseOnlyTested}' AS barrier, ${pga.loc("zc")}`,
+};
+
+/** JSON.parse(JSON.stringify(v, ...)): a deep copy, the value is encoded as JSON text first. Read off the sink. */
+const stringifyClone: PGCypher = {
+    query: `MATCH (zk:CallExpression) WHERE zk.id = $sink
+MATCH (zk)-[:SON {key: 'callee'}]->(zm:MemberExpression)
+WITH zk, zm
+MATCH (zm)-[:SON {key: 'property'}]->(zp:Identifier)
+WITH zk, zm, zp
+WHERE zp.name = 'stringify'
+MATCH (zm)-[:SON {key: 'object'}]->(zo:Identifier)
+WITH zk, zo
+WHERE zo.name = 'JSON'
+RETURN zk.id AS id, 'parse' AS kind, 'a JSON.stringify round trip (deep copy)' AS text, '${REASON.stringifyClone}' AS barrier, ${pga.loc("zk")}`,
+};
+
+/**
+ * The value is the key of a getItem(key) call on the flow (`JSON.parse(sessionStorage.getItem("draft_" + id))`): it
+ * picks which stored item is read, and the stored text is what the app wrote. From the $path nodes, one step at a time.
+ */
+const lookupKey: PGCypher = {
+    query: `MATCH (zx) WHERE zx.id IN $path
+MATCH (zc:CallExpression)-[za:SON {key: 'arguments'}]->(zx)
+WITH zc, za
+WHERE za.idx = 0 AND zc.id IN $path
+MATCH (zc)-[:SON {key: 'callee'}]->(zm:MemberExpression)
+WITH zc, zm
+MATCH (zm)-[:SON {key: 'property'}]->(zp:Identifier)
+WITH zc, zp
+WHERE zp.name = 'getItem'
+RETURN DISTINCT zc.id AS id, 'lookup' AS kind, 'the value is a getItem key' AS text, '${REASON.lookupKey}' AS barrier, ${pga.loc("zc")}`,
+};
+
 /** URL-derived value parsed as JSON */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, parseOnlyTested, stringifyClone, lookupKey],
     exclusions: [...exclusions, rawUrlIntoTemplate],
     from: [urlRead, windowName],
     mode: "deep",
@@ -39,7 +84,7 @@ export default {
     name: `Client-side JSON injection: URL or window.name value parsed as JSON`,
     severity: "low",
     message: `URL-derived value parsed as JSON`,
-    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into JSON.parse() or jQuery $.parseJSON(). Low severity on its own: it lets an attacker shape objects the page trusts (feature flags, configuration, nested keys for prototype pollution). Flows on to an HTML sink are reported by the DOM XSS rules.`,
+    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into JSON.parse() or jQuery $.parseJSON(). Low severity on its own: it lets an attacker shape objects the page trusts (feature flags, configuration, nested keys for prototype pollution). Flows on to an HTML sink are reported by the DOM XSS rules. A parse whose result is dropped or only tested (a validity check), a JSON.stringify round trip, and a value that only picks a getItem key are reported as suppressed.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],

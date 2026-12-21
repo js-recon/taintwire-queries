@@ -3,9 +3,29 @@ import { pga } from "./pga.pgq";
 
 // Message listeners and the event.data they read, chained through `uses`: $handler, then $listener.
 
-/** The listener's receiver is a Worker, WebSocket, EventSource or BroadcastChannel (`ws = new WebSocket(...); ws.onmessage = h`): its messages come from this origin's own script or server, not another window. */
-const nonWindowReceiver = (o: string) => `EXISTS { MATCH (${o})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'callee'}]->(zf)
-WHERE zn.type = 'NewExpression' AND zf.name IN ['Worker', 'SharedWorker', 'WebSocket', 'EventSource', 'BroadcastChannel'] }`;
+const CHANNELS = pga.list(["Worker", "SharedWorker", "WebSocket", "EventSource", "BroadcastChannel"]);
+/**
+ * The listener's receiver is a Worker, WebSocket, EventSource or BroadcastChannel: its messages come from this
+ * origin's own script or server, not another window. The receiver is a name bound to `new Worker(...)`
+ * (`ws = new WebSocket(...); ws.onmessage = h`), or a field `x.p` where this file stores such an object under the
+ * same name: `this.p = new Worker(...)`, `{ p: new Worker(...) }`, or `this.p = make(...)` with `make` a function
+ * declaration that constructs one (a worker factory).
+ * shortcut: a field is matched by its name in the file, not by its object; upgrade if a same-named field turns out
+ * to hold a window. Joined nodes are label-free: a label missing from the graph fails the query.
+ */
+const nonWindowReceiver = (o: string) => `(EXISTS { MATCH (${o})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'callee'}]->(zf)
+WHERE zn.type = 'NewExpression' AND zf.name IN ${CHANNELS} }
+ OR EXISTS { MATCH (${o})-[:SON {key: 'property'}]->(zp), (za)-[:SON {key: 'left'}]->(zl)-[:SON {key: 'property'}]->(zlp), (za)-[:SON {key: 'right'}]->(zn)-[:SON {key: 'callee'}]->(zf)
+WHERE ${o}.type = 'MemberExpression' AND za.type = 'AssignmentExpression' AND zl.type = 'MemberExpression' AND zn.type = 'NewExpression' AND zf.name IN ${CHANNELS}
+  AND zlp.name = zp.name AND za.file = ${o}.file }
+ OR EXISTS { MATCH (${o})-[:SON {key: 'property'}]->(zp), (zop)-[:SON {key: 'key'}]->(zk), (zop)-[:SON {key: 'value'}]->(zn)-[:SON {key: 'callee'}]->(zf)
+WHERE ${o}.type = 'MemberExpression' AND zop.type = 'ObjectProperty' AND zn.type = 'NewExpression' AND zf.name IN ${CHANNELS}
+  AND zk.name = zp.name AND zop.file = ${o}.file }
+ OR EXISTS { MATCH (${o})-[:SON {key: 'property'}]->(zp), (za)-[:SON {key: 'left'}]->(zl)-[:SON {key: 'property'}]->(zlp), (za)-[:SON {key: 'right'}]->(zc)-[:SON {key: 'callee'}]->(zci)-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zfn),
+    (zw)-[:SON {key: 'callee'}]->(zwf)
+WHERE ${o}.type = 'MemberExpression' AND za.type = 'AssignmentExpression' AND zl.type = 'MemberExpression' AND zc.type = 'CallExpression' AND zfn.type = 'FunctionDeclaration'
+  AND zlp.name = zp.name AND za.file = ${o}.file
+  AND zw.type = 'NewExpression' AND zwf.name IN ${CHANNELS} AND zw.file = zfn.file AND zw.startOffset > zfn.startOffset AND zw.endOffset < zfn.endOffset })`;
 
 /**
  * The listener is registered in a worker: the scope of the registration x (every function around x also holds the

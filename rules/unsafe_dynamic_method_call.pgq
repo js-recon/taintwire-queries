@@ -1,9 +1,10 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead, windowName } from "../lib/sources.pgq";
 import { messageData } from "../lib/postmessage.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
 
 // A computed key that folds to a constant, as obfuscators write them: (l = ["a", 1, "b"], l)[0], a sequence ending
 // in a literal, or an index into an array literal (["a", "b"][1]).
@@ -12,9 +13,43 @@ const constantKey = (n: string) => `(EXISTS { MATCH (${n})-[zx:SON {key: 'expres
   OR EXISTS { MATCH (${n})-[:SON {key: 'object'}]->(za), (${n})-[:SON {key: 'property'}]->(zi) WHERE ${n}.type = 'MemberExpression' AND zi.type = 'NumericLiteral'
     AND (za.type = 'ArrayExpression' OR (za.type = 'SequenceExpression' AND EXISTS { MATCH (za)-[:SON {key: 'expressions'}]->(zq)-[:SON {key: 'right'}]->(zr) WHERE zq.type = 'AssignmentExpression' AND zr.type = 'ArrayExpression' })) })`;
 
+/**
+ * The receiver is a pending-callback table: a `var t = {}` inside a function (a top-level var is a window property
+ * any script can fill), never reassigned, only used as t[k] (no t.name, never passed or returned), and written only
+ * as t[id] = v with id a variable whose initializer calls Math.random (a random id, or a counter that starts at a
+ * random number). A reply handler (t[msg.callId](...)) can then only reach a callback this code stored under an id
+ * the sender can't guess, or an inherited Object.prototype method, which runs nothing an attacker picks.
+ * shortcut: a counter that starts at a fixed number is not accepted; add it if a table keyed that way shows up.
+ */
+const ownTable: PGCypher = {
+    query: `MATCH (m:MemberExpression)-[:SON {key: 'property'}]->(k), (m)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(d:Identifier)<-[:SON {key: 'id'}]-(v)-[:SON {key: 'init'}]->(i)
+WHERE k.id = $sink AND v.type = 'VariableDeclarator' AND i.type = 'ObjectExpression' AND NOT EXISTS { MATCH (i)-[:SON {key: 'properties'}]->() }
+  AND EXISTS { MATCH (zf) WHERE zf.type IN ${pga.functions} AND zf.file = v.file AND zf.startOffset < v.startOffset AND zf.endOffset > v.endOffset }
+  AND NOT EXISTS { MATCH (zw)-[:WRITES]->(d) WHERE zw.id <> v.id }
+  AND NOT EXISTS { MATCH (zr:Identifier)-[:REFERS_TO]->(d) WHERE NOT EXISTS { MATCH (zr)<-[:SON {key: 'object'}]-(zm:MemberExpression) WHERE zm.props CONTAINS '"computed":true' } }
+  AND NOT EXISTS { MATCH (zr:Identifier)-[:REFERS_TO]->(d), (zr)<-[:SON {key: 'object'}]-(zm:MemberExpression)<-[:SON {key: 'left'}]-(za), (zm)-[:SON {key: 'property'}]->(zk)
+    WHERE za.type = 'AssignmentExpression' AND NOT EXISTS { MATCH (zk)-[:REFERS_TO]->(zkd:Identifier)<-[:SON {key: 'id'}]-(zkv)-[:SON {key: 'init'}]->(zki), (zc:CallExpression)-[:SON {key: 'callee'}]->(zcm:MemberExpression)-[:SON {key: 'property'}]->(zcp:Identifier)
+      WHERE zkv.type = 'VariableDeclarator' AND zcp.name = 'random' AND zc.file = zki.file AND zc.startOffset >= zki.startOffset AND zc.endOffset <= zki.endOffset } }
+RETURN o.id AS id, 'table' AS kind, 'callbacks stored under random ids' AS text, '${REASON.ownTable}' AS barrier, ${pga.loc("o")}`,
+};
+
+/**
+ * The sink is in the reCAPTCHA client: its file holds the class names of the reCAPTCHA checkbox widget, which only
+ * that client renders ("rc-anchor-checkbox" and "recaptcha-checkbox"). Matched by content, not by path or host: a
+ * page that only styles or hides the badge holds neither. Its obfuscated VM makes computed calls over its own
+ * tables, and the page's URL reaches them only as data it reports.
+ */
+const recaptchaVm: PGCypher = {
+    query: `MATCH (k) WHERE k.id = $sink
+MATCH (a:StringLiteral) WHERE a.file = k.file AND a.value = 'rc-anchor-checkbox'
+MATCH (b:StringLiteral) WHERE b.file = k.file AND b.value = 'recaptcha-checkbox'
+WITH DISTINCT k
+RETURN k.id AS id, 'vendor' AS kind, 'in the reCAPTCHA client (its checkbox widget strings)' AS text, '${REASON.recaptcha}' AS barrier, ${pga.loc("k")}`,
+};
+
 /** URL-derived value selects a method to call */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, ownTable, recaptchaVm],
     exclusions,
     from: [urlRead, windowName, messageData],
     mode: "deep",

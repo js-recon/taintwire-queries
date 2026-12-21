@@ -1,0 +1,7 @@
+[
+    "fragment: after \"…docs\", in location.hash [barrier]",
+    "query: after \"…help\", in location.search [barrier]",
+    "query: after \"…home\", in location.search [barrier]",
+    "query: after \"…logout\", in location.search [barrier]",
+    "query: after \"…signin\", in location.search [barrier]"
+]

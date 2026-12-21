@@ -7,6 +7,6 @@
 #            false, and raise `version` (and package.json), once a taintwire release has those features.
 #   branch   the js-recon/taintwire branch to build when dev is true.
 #
-version: 0.2.0-alpha.9
+version: 0.2.0-alpha.10
 dev: false
 branch: dev

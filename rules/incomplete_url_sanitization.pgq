@@ -1,12 +1,44 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlRead, windowName } from "../lib/sources.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
+import { REASON } from "../lib/barriers.pgq";
+
+// The check only picks between values the code fixes. A fixed value: a string (not "*", a postMessage wildcard; not a
+// number or boolean, which may be a flag that gates anything), x = <such a string>, a sequence of those assignments, or
+// a ?: whose branches are those.
+const leaf = (x: string) => `(${x}.type = 'StringLiteral' AND ${x}.value <> '*')`;
+const assigns = (x: string, v: string) => `(${x}.type = 'AssignmentExpression' AND EXISTS { MATCH (${x})-[:SON {key: 'right'}]->(${v}r) WHERE ${leaf(`${v}r`)} })`;
+const sequence = (x: string, v: string) => `(${x}.type = 'SequenceExpression'
+    AND NOT EXISTS { MATCH (${x})-[:SON {key: 'expressions'}]->(${v}e) WHERE ${v}e.type <> 'AssignmentExpression' }
+    AND NOT EXISTS { MATCH (${x})-[:SON {key: 'expressions'}]->(:AssignmentExpression)-[:SON {key: 'right'}]->(${v}r) WHERE NOT ${leaf(`${v}r`)} })`;
+const fixed = (x: string, v: string) => `(${leaf(x)} OR ${assigns(x, v + "a")} OR ${sequence(x, v + "s")}
+  OR (${x}.type = 'ConditionalExpression'
+    AND NOT EXISTS { MATCH (${x})-[${v}k:SON]->(${v}b) WHERE ${v}k.key IN ['consequent', 'alternate'] AND NOT (${leaf(`${v}b`)} OR ${v}b.type IN ['AssignmentExpression', 'SequenceExpression']) }
+    AND NOT EXISTS { MATCH (${x})-[${v}k:SON]->(${v}b:AssignmentExpression)-[:SON {key: 'right'}]->(${v}r) WHERE ${v}k.key IN ['consequent', 'alternate'] AND NOT ${leaf(`${v}r`)} }
+    AND NOT EXISTS { MATCH (${x})-[${v}k:SON]->(:SequenceExpression)-[:SON {key: 'expressions'}]->(${v}e) WHERE ${v}k.key IN ['consequent', 'alternate'] AND ${v}e.type <> 'AssignmentExpression' }
+    AND NOT EXISTS { MATCH (${x})-[${v}k:SON]->(:SequenceExpression)-[:SON {key: 'expressions'}]->(:AssignmentExpression)-[:SON {key: 'right'}]->(${v}r) WHERE ${v}k.key IN ['consequent', 'alternate'] AND NOT ${leaf(`${v}r`)} }))`;
+/**
+ * The substring check sits in the test of c ? a : b with a and b fixed (cookie domain = href.indexOf("x.com") > -1 ?
+ * ".x.com" : ".y.com", a label, a link to one of two own pages), or in the left of check && (x = "<fixed>"): a bypass only
+ * switches between values the code itself fixes. A check that guards code (if, &&, a call) is not matched.
+ */
+const fixedChoice: PGCypher = {
+    query: `MATCH (zk) WHERE zk.id = $sink
+MATCH (q:ConditionalExpression)-[:SON {key: 'test'}]->(t), (q)-[:SON {key: 'consequent'}]->(qc), (q)-[:SON {key: 'alternate'}]->(qa)
+WHERE t.file = zk.file AND t.startOffset <= zk.startOffset AND t.endOffset >= zk.endOffset AND ${fixed("qc", "zc")} AND ${fixed("qa", "zd")}
+RETURN q.id AS id, 'choice' AS kind, 'picks between fixed values' AS text, '${REASON.fixedChoice}' AS barrier, ${pga.loc("q")}
+UNION
+MATCH (zk) WHERE zk.id = $sink
+MATCH (q:LogicalExpression)-[:SON {key: 'left'}]->(t), (q)-[:SON {key: 'right'}]->(qa)
+WHERE q.operator = '&&' AND t.file = zk.file AND t.startOffset <= zk.startOffset AND t.endOffset >= zk.endOffset AND (${assigns("qa", "zea")} OR ${sequence("qa", "zes")})
+RETURN q.id AS id, 'choice' AS kind, 'picks between fixed values' AS text, '${REASON.fixedChoice}' AS barrier, ${pga.loc("q")}`,
+};
 
 /** URL-derived value checked against a hostname by substring */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, fixedChoice],
     exclusions,
     from: [urlRead, windowName],
     mode: "deep",
@@ -34,7 +66,7 @@ export default {
     name: `Incomplete URL sanitization: URL value checked with a substring/prefix/suffix test on a hostname`,
     severity: "low",
     message: `URL-derived value checked against a hostname by substring`,
-    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into the receiver of .includes()/.indexOf()/.startsWith()/.endsWith() against a hostname literal with no boundary: includes('example.com') or startsWith('https://example.com') without a trailing '/', and endsWith('example.com') without a leading '.'. These checks pass for attacker hosts such as example.com.attacker.net or attackerexample.com, so a redirect or origin allowlist built on them can be bypassed. Parse with new URL() and compare origin or hostname exactly.`,
+    description: `Taint flow from a URL read (location.hash/search/href, document.URL/documentURI/referrer/baseURI) or window.name into the receiver of .includes()/.indexOf()/.startsWith()/.endsWith() against a hostname literal with no boundary: includes('example.com') or startsWith('https://example.com') without a trailing '/', and endsWith('example.com') without a leading '.'. These checks pass for attacker hosts such as example.com.attacker.net or attackerexample.com, so a redirect or origin allowlist built on them can be bypassed. Parse with new URL() and compare origin or hostname exactly. A check that only picks between values the code fixes (a ?: with string branches, check && x = "<string>") is reported as suppressed.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],

@@ -1,9 +1,8 @@
-// a response total formatted as money before .html(): reported, with the numeric sanitizer on the way
+// a response total formatted as money before .html(), of a response passed in (the request is not known here): reported, with the numeric sanitizer on the way
 function formatTotal(input) {
     return accounting.formatMoney(input, "$", 2);
 }
-async function show() {
-    const res = await fetch("/api/totals");
+async function show(res) {
     const total = await res.text();
     $("#total").html(formatTotal(total));
 }
