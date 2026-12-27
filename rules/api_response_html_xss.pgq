@@ -357,7 +357,7 @@ RETURN s.id AS id, 'request' AS kind, 'a vendor host or static file, and the req
 
 const sinks = [...htmlSinks, ...frameworkHtmlSinks, ...jsExecSinks];
 const flow = (from: PGSelector, extra: PGCypher[] = []): PGSelector => ({
-    interceptors: [...interceptors, ...validJson, ...extra], exclusions: [...exclusions, ieOnlySource], from, mode: "deep", maxHops: 8, cypher: sinks,
+    interceptors: [...interceptors, validJson, ...extra], exclusions: [...exclusions, ieOnlySource], from, mode: "deep", maxHops: 8, cypher: sinks,
 });
 
 /**

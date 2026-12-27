@@ -218,55 +218,52 @@ WHERE NOT coalesce(zr.key = 'right' AND zpar.type = 'AssignmentExpression' AND z
 WITH DISTINCT k`;
 
 /**
+ * From the rows (`keep`) to `navigates` = 1: setAttribute(name, v) in a function that takes the name as a parameter (a DOM
+ * runtime's own attribute setter). The sink alone doesn't tell a link from a resource, so resourceSink counts it as one.
+ * Here the call through which $path enters the function passes a literal navigation attribute (setAttr(el, "href", v)),
+ * the parameter is never reassigned, and no other call of the function gets a value of this flow. srcdoc and on* are no
+ * navigation attributes: they take HTML and code.
+ * shortcut: a call that another source reaches is not seen (one finding per sink); upgrade with a finding per call.
+ */
+// After the shape is down to its rows: as a query of its own it ran the whole shape a second time (12 s a finding).
+const callerNavigates = (keep: string) => `OPTIONAL MATCH (zrc:CallExpression)-[zri:SON {key: 'arguments'}]->(zrk) WHERE zrk.id = $sink
+WITH ${keep}, zrc, zri
+OPTIONAL MATCH (zrc)-[zrj:SON {key: 'arguments'}]->(zrn)
+WITH ${keep}, zrc, zri, zrj, zrn
+WHERE zrc IS NULL OR zrj.idx = 0
+OPTIONAL MATCH (zrc)-[:SON {key: 'callee'}]->(zrm)-[:SON {key: 'property'}]->(zrq)
+WITH ${keep}, CASE WHEN zri.idx = 1 AND zrn.type = 'Identifier' AND zrq.name = 'setAttribute' THEN zrn.id END AS nid
+OPTIONAL MATCH (zrn)-[:REFERS_TO]->(zrd) WHERE zrn.id = nid
+WITH ${keep}, zrd
+OPTIONAL MATCH (zrd)<-[:WRITES]-(zrw)
+WITH ${keep}, zrd, count(zrw) AS writes
+OPTIONAL MATCH (zrd)<-[zrg:SON {key: 'params'}]-(zrf)
+WITH ${keep}, writes, zrf, zrg.idx AS pos
+OPTIONAL MATCH (zrf)<-[:CALLS]-(zrz)
+WITH ${keep}, writes, pos, zrz
+OPTIONAL MATCH (zrz)-[zry:SON {key: 'arguments'}]->(zrv)
+WITH ${keep}, writes, zrz.id AS call, max(CASE WHEN zrv.id IN $path THEN 1 ELSE 0 END) AS onPath, max(CASE WHEN zrv.id IN $flow THEN 1 ELSE 0 END) AS inFlow,
+  max(CASE WHEN zry.idx = pos AND zrv.type = 'StringLiteral' AND ${oneOf("zrv.value", ["href", "action", "formaction"])} THEN 1 ELSE 0 END) AS literal
+WITH ${keep}, writes, sum(onPath * literal) AS good, sum(inFlow) + sum(onPath) - 2 * sum(onPath * literal) AS other
+WITH ${keep}, CASE WHEN writes = 0 AND good = 1 AND other = 0 THEN 1 ELSE 0 END AS navigates`;
+
+/**
  * path / query / fragment / origin at the last string join on the path. `kinds` are a barrier for the rule, except
  * that on a resource URL (src, data) only the fragment is: a fixed host still serves what the path or query picks.
- * The second query is for a setAttribute whose name the caller fixes (callerNavigates).
+ * A setAttribute whose name the caller fixes to a link attribute is no resource (callerNavigates).
  */
-const urlPosition = (kinds: Kind[]): PGCypher[] => {
+const urlPosition = (kinds: Kind[]): PGCypher => {
     const onResource = kinds.filter((k) => RESOURCE.includes(k));
-    const rows = (sink: string, why: string): PGCypher => ({
-        query: `${shape(sink)}
+    const mixed = onResource.length < kinds.length;
+    const why = mixed ? `CASE WHEN navigates = 0 AND ${resourceSink} THEN ${kindBarrier("kind", onResource)} ELSE ${kindBarrier("kind", kinds)} END` : kindBarrier("kind", kinds);
+    return {
+        query: `${shape(urlSink)}
 UNWIND ${pga.list(URL_KINDS.map(([k]) => k))} AS kind
 WITH cid, file, line, col, pre, mark, fixed, within, kind
 WHERE ${URL_KINDS.map(([k, re]) => `(kind = '${k}' AND regexp_full_match(pre, '${re}'))`).join("\n   OR ")}
-RETURN cid AS id, kind, ${text} AS text${barrier(why)}, file, line, col`,
-    });
-    if (onResource.length === kinds.length) return [rows(urlSink, kindBarrier("kind", kinds))];
-    const generic = rows(urlSink, `CASE WHEN ${resourceSink} THEN ${kindBarrier("kind", onResource)} ELSE ${kindBarrier("kind", kinds)} END`);
-    // path and origin are a barrier at navigation sinks only, and only those have the computed attribute name
-    return kinds.includes("path") ? [generic, rows(callerNavigates, kindBarrier("kind", kinds))] : [generic];
+${mixed ? `${callerNavigates("cid, file, line, col, mark, fixed, within, kind")}\n` : ""}RETURN cid AS id, kind, ${text} AS text${barrier(why)}, file, line, col`,
+    };
 };
-
-/**
- * setAttribute(name, v) in a function that takes the name as a parameter (a DOM runtime's own attribute setter). The sink
- * alone doesn't tell a link from a resource, so resourceSink counts it as one. Here the call through which $path enters the
- * function passes a literal navigation attribute (setAttr(el, "href", v)), the parameter is never reassigned, and no other
- * call of the function gets a value of this flow. srcdoc and on* are no navigation attributes: they take HTML and code.
- * shortcut: a call that another source reaches is not seen (one finding per sink); upgrade with a finding per call.
- */
-const callerNavigates = `MATCH (zrc:CallExpression)-[zri:SON {key: 'arguments'}]->(k) WHERE k.id = $sink
-WITH k, zrc, zri
-MATCH (zrc)-[zrj:SON {key: 'arguments'}]->(zrn)
-WITH k, zrc, zri, zrj, zrn
-WHERE zri.idx = 1 AND zrj.idx = 0 AND zrn.type = 'Identifier'
-MATCH (zrc)-[:SON {key: 'callee'}]->(zrm)-[:SON {key: 'property'}]->(zrq)
-WITH k, zrn, zrq
-WHERE zrq.name = 'setAttribute'
-MATCH (zrn)-[:REFERS_TO]->(zrd)
-WITH k, zrd
-MATCH (zrd)<-[zrg:SON {key: 'params'}]-(zrf)
-WITH k, zrd, zrf, zrg.idx AS pos
-OPTIONAL MATCH (zrd)<-[:WRITES]-(zrw)
-WITH k, zrf, pos, count(zrw) AS writes
-WHERE writes = 0
-MATCH (zrf)<-[:CALLS]-(zrz)
-WITH k, pos, zrz
-MATCH (zrz)-[zry:SON {key: 'arguments'}]->(zrv)
-WITH k, zrz.id AS call, max(CASE WHEN zrv.id IN $path THEN 1 ELSE 0 END) AS onPath, max(CASE WHEN zrv.id IN $flow THEN 1 ELSE 0 END) AS inFlow,
-  max(CASE WHEN zry.idx = pos AND zrv.type = 'StringLiteral' AND ${oneOf("zrv.value", ["href", "action", "formaction"])} THEN 1 ELSE 0 END) AS navigates
-WITH k, sum(onPath * navigates) AS good, sum(inFlow) + sum(onPath) - 2 * sum(onPath * navigates) AS other
-WHERE good = 1 AND other = 0
-WITH DISTINCT k`;
 
 /** The sink is the first argument of $()/jQuery(). */
 const jquerySink = `MATCH (k) WHERE k.id = $sink
@@ -428,32 +425,46 @@ RETURN h.id AS id, 'host' AS kind, 'this page ' + hp.name AS text, ${pga.loc("h"
 /** HTML and other non-URL sinks: a value that is only the page's own host. */
 export const hostConfinements: PGCypher[] = [ownHost];
 
-/** document.createElement(<one of tags>), or new Image() for "img", as the value `v` of a write (also x = (y = new Image())). */
-const madeElement = (v: string, tags: string[]) => {
-    const one = (x: string) => `((${x}.type = 'CallExpression' AND EXISTS { MATCH (${x})-[:SON {key: 'callee'}]->(${x}m)-[:SON {key: 'property'}]->(${x}p), (${x})-[${x}a:SON {key: 'arguments'}]->(${x}t)
-  WHERE ${x}p.name = 'createElement' AND ${x}a.idx = 0 AND ${x}t.type = 'StringLiteral' AND lower(${x}t.value) IN ${pga.list(tags)} })${
-        tags.includes("img") ? ` OR (${x}.type = 'NewExpression' AND EXISTS { MATCH (${x})-[:SON {key: 'callee'}]->(${x}f) WHERE ${x}f.name = 'Image' })` : ""
-    })`;
-    return `(${one(v)} OR (${v}.type = 'AssignmentExpression' AND EXISTS { MATCH (${v})-[:SON {key: 'right'}]->(${v}r) WHERE ${one(`${v}r`)} }))`;
-};
-/** getElementById/querySelector(...): an element looked up, not made. */
-const lookupElement = (v: string) =>
-    `(${v}.type = 'CallExpression' AND EXISTS { MATCH (${v})-[:SON {key: 'callee'}]->(${v}m)-[:SON {key: 'property'}]->(${v}p) WHERE ${v}p.name IN ['getElementById', 'querySelector'] })`;
 /**
- * `e` is a name that some write makes an element of `tags`, and every other write makes one too or, with `lookup`,
- * looks one up: s = document.getElementById(id); s || ((s = document.createElement("style")).id = id).
+ * el.<prop> = v on an element of `tags`: el is document.createElement(<one of tags>) or, for "img", new Image(), also as
+ * x = (y = new Image()). It is made right there, or el is a name that some write makes such an element, and every other
+ * write makes one too or, with `lookup`, looks one up (getElementById, querySelector):
+ * s = document.getElementById(id); s || ((s = document.createElement("style")).id = id).
  * shortcut: the looked-up element is taken to be the one this code makes; a member (this.el) isn't followed. Upgrade
  * if a confined finding writes into another kind of element found by the same id.
  */
-const elementOf = (e: string, tags: string[], lookup: boolean) => `(${e}.type = 'Identifier'
- AND EXISTS { MATCH (${e})-[:REFERS_TO]->(zed)<-[:WRITES]-(zew)-[zek:SON]->(zev) WHERE zek.key IN ['right', 'init'] AND ${madeElement("zev", tags)} }
- AND NOT EXISTS { MATCH (${e})-[:REFERS_TO]->(zfd)<-[:WRITES]-(zfw)
-   WHERE NOT EXISTS { MATCH (zfw)-[zfk:SON]->(zfv) WHERE zfk.key IN ['right', 'init'] AND ${lookup ? `(${madeElement("zfv", tags)} OR ${lookupElement("zfv")})` : madeElement("zfv", tags)} } })`;
-/** el.<prop> = v on an element of `tags`, also right where it is made: new Image().src = v. */
+// From the sink, one path per MATCH: as nested EXISTS patterns Ladybug matched them over the whole graph.
 const elementWrite = (props: string[], tags: string[], lookup: boolean, kind: Kind, text: string, kinds: Kind[]): PGCypher => ({
-    query: `MATCH (k) WHERE k.id = $sink
-MATCH (a:AssignmentExpression)-[:SON {key: 'right'}]->(k), (a)-[:SON {key: 'left'}]->(l:MemberExpression)-[:SON {key: 'property'}]->(lp:Identifier), (l)-[:SON {key: 'object'}]->(e)
-WHERE lp.name IN ${pga.list(props)} AND (${madeElement("e", tags)} OR ${elementOf("e", tags, lookup)})
+    query: `MATCH (a:AssignmentExpression)-[:SON {key: 'right'}]->(k) WHERE k.id = $sink
+WITH a
+MATCH (a)-[:SON {key: 'left'}]->(l)-[:SON {key: 'property'}]->(lp)
+WITH a, l, lp
+WHERE lp.name IN ${pga.list(props)}
+MATCH (l)-[:SON {key: 'object'}]->(e)
+WITH a, e
+OPTIONAL MATCH (e)-[:REFERS_TO]->(d)
+WITH a, e, d
+OPTIONAL MATCH (d)<-[:WRITES]-(w)
+WITH a, e, w
+OPTIONAL MATCH (w)-[wk:SON]->(wv)
+WITH a, e.id AS eid, w.id AS wid, max(CASE WHEN wk.key = 'right' OR wk.key = 'init' THEN wv.id END) AS written
+WITH a, wid, CASE WHEN wid IS NULL THEN eid ELSE written END AS vid
+OPTIONAL MATCH (v) WHERE v.id = vid
+WITH a, wid, v
+OPTIONAL MATCH (v)-[:SON {key: 'right'}]->(vr)
+WITH a, wid, CASE WHEN v.type = 'AssignmentExpression' THEN 0 ELSE 1 END AS direct, CASE WHEN v.type = 'AssignmentExpression' THEN vr.id ELSE v.id END AS xid
+OPTIONAL MATCH (x) WHERE x.id = xid
+WITH a, wid, direct, x
+OPTIONAL MATCH (x)-[:SON {key: 'callee'}]->(xm)
+WITH a, wid, direct, x, xm
+OPTIONAL MATCH (xm)-[:SON {key: 'property'}]->(xp)
+WITH a, wid, direct, x, xm, xp
+OPTIONAL MATCH (x)-[xa:SON {key: 'arguments'}]->(xt)
+WITH a, wid, max(CASE WHEN x.type = 'CallExpression' AND xp.name = 'createElement' AND xa.idx = 0 AND xt.type = 'StringLiteral' AND ${oneOf("lower(xt.value)", tags)} THEN 1
+    ${tags.includes("img") ? "WHEN x.type = 'NewExpression' AND xm.name = 'Image' THEN 1 " : ""}ELSE 0 END) AS made,
+  max(CASE WHEN ${lookup} AND direct = 1 AND x.type = 'CallExpression' AND ${oneOf("xp.name", ["getElementById", "querySelector"])} THEN 1 ELSE 0 END) AS looked
+WITH a, count(*) AS writes, sum(made) AS made, sum(CASE WHEN made = 1 OR looked = 1 THEN 1 ELSE 0 END) AS known
+WHERE made > 0 AND known = writes
 RETURN a.id AS id, '${kind}' AS kind, '${text}' AS text${literalBarrier(kind, kinds)}, ${pga.loc("a")}`,
 });
 /** HTML sinks: innerHTML of a <style> element. A raw-text element: the fragment parser reads it all as text, even "</style>". */
@@ -573,7 +584,7 @@ RETURN c.id AS id, 'attribute' AS kind, 'setAttribute name always holds a fixed 
 // Each list takes the kinds that are a barrier for the rule (lib/barriers.pgq): the same kinds are reported either
 // way, and only those get a `barrier` reason.
 /** URL sinks (navigation, links, requests, history): where in the URL the value lands, and sinks that confine it. */
-export const confinements = (kinds: Kind[]): PGCypher[] => [...urlPosition(kinds), historySink(kinds), pinnedPostMessage(kinds), ownTarget(kinds)];
+export const confinements = (kinds: Kind[]): PGCypher[] => [urlPosition(kinds), historySink(kinds), pinnedPostMessage(kinds), ownTarget(kinds)];
 /** jQuery $() sinks: a selector string, not HTML. */
 export const selectorConfinements = (kinds: Kind[]): PGCypher[] => [selectorPosition(kinds), hashSelector(kinds)];
 /** postMessage sinks: a pinned target origin. */

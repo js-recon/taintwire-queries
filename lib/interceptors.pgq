@@ -550,15 +550,15 @@ const notOp = (z: string, op: string) => `NOT (${z}.type = 'LogicalExpression' A
  * under || or ! is no condition by itself, so it is not a z. Starts from the guard tests in $found, so a query built on
  * it goes after the guard queries.
  */
-const accepted = `MATCH (k) WHERE k.id = $sink
-MATCH (t) WHERE t.id IN $found
-WITH k, t
+// The sink is bound last: carried through the SON hops it made each of them 10 times slower (1 s on an 800 MB graph).
+const accepted = `MATCH (t) WHERE t.id IN $found
 MATCH (t)<-[gt:SON]-(g)
-WITH k, t, gt, g
+WITH t, gt, g
 WHERE (gt.key = 'test' AND g.type IN ['IfStatement', 'ConditionalExpression']) OR (gt.key = 'left' AND g.type = 'LogicalExpression' AND g.operator = '&&')
 MATCH (g)-[b:SON]->(br)
-WITH k, t, g, b, br
-WHERE b.key IN ['consequent', 'right'] AND ${holds("br")} AND ${sameFunction("g")}
+WITH t, g, b, br
+WHERE b.key IN ['consequent', 'right']
+MATCH (k) WHERE k.id = $sink AND ${holds("br")} AND ${sameFunction("g")}
 WITH DISTINCT k, t, g, br
 MATCH (z) WHERE ${inside("z", "t")}
 WITH k, g, br, t, z
@@ -724,12 +724,14 @@ export const fixedValue: PGCypher[] = [equalsFixed, inFixedList].map((check) => 
 const plain = (r: string) => `replace(replace(${r}.props, '\\\\', ''), '"', '')`;
 const patterned = (r: string, patterns: string[], flags: string) => `(${patterns.map((p) => `${plain(r)} CONTAINS 'pattern:${p},flags:${flags}}'`).join(" OR ")})`;
 const JSON_LEFT = ["^[],:{}s]*$", "^[],:{}su2028u2029]*$"];
-const JSON_STEPS: [string[], string][] = [
-    [["(?:^|:|,)(?:s*[)+", "(?:^|:|,)(?:[su2028u2029]*[)+"], ""],
-    [["[^nr]*|true|false|null|-?d+(?:.d*)?(?:[eE][+-]?d+)?", "(?:[^nru2028u2029x00-x08x0a-x1f]*|true|false|null|-?d+(?:.d*)?(?:[eE][+-]?d+)?)[su2028u2029]*(?=:|,|]|}|$)"], "]"],
-    [["(?:[/bfnrt]|u[0-9a-fA-F]{4})", "[/bfnrtu]"], "@"],
-];
-/** From t0 to vd, the binding whose text the validator accepts: /^[...]*$/.test(x.replace(...).replace(...).replace(...)), also as `blank ? false : <test>`. */
+const JSON_ARRAYS = ["(?:^|:|,)(?:s*[)+", "(?:^|:|,)(?:[su2028u2029]*[)+"];
+const JSON_VALUES = ["[^nr]*|true|false|null|-?d+(?:.d*)?(?:[eE][+-]?d+)?", "(?:[^nru2028u2029x00-x08x0a-x1f]*|true|false|null|-?d+(?:.d*)?(?:[eE][+-]?d+)?)[su2028u2029]*(?=:|,|]|}|$)"];
+const JSON_ESCAPES = ["(?:[/bfnrt]|u[0-9a-fA-F]{4})", "[/bfnrtu]"];
+/**
+ * From t0 to vd, the binding whose text the validator accepts: /^[...]*$/.test(x.replace(...).replace(...).replace(...)),
+ * also as `blank ? false : <test>`. The test is read as its tokens in source order, with nothing else in it: a hop per
+ * node took 16 MATCHes.
+ */
 const jsonTest = (keep: string) => `OPTIONAL MATCH (t0)-[:SON {key: 'consequent'}]->(tc)
 WITH ${keep}, t0, tc
 OPTIONAL MATCH (tc)-[:SON {key: 'argument'}]->(tca)
@@ -739,62 +741,46 @@ WITH ${keep}, CASE WHEN ta IS NULL THEN t0.id WHEN (tc.type = 'NumericLiteral' A
   OR (tc.type = 'UnaryExpression' AND tc.operator = '!' AND tca.type = 'NumericLiteral' AND cast(tca.value, 'STRING') = '1') THEN ta.id END AS tid
 MATCH (t:CallExpression) WHERE t.id = tid
 WITH ${keep}, t
-MATCH (t)-[:SON {key: 'callee'}]->(tm)-[:SON {key: 'property'}]->(tp)
-WITH ${keep}, t, tm, tp
-WHERE tp.name = 'test'
-MATCH (tm)-[:SON {key: 'object'}]->(tr)
-WITH ${keep}, t, tr
-WHERE tr.type = 'RegExpLiteral' AND ${patterned("tr", JSON_LEFT, "")}
-MATCH (t)-[:SON {key: 'arguments'}]->(r0)
-${JSON_STEPS.map(([patterns, by], i) => `WITH ${keep}, r${i}
-MATCH (r${i})-[ra${i}:SON {key: 'arguments'}]->(rx${i})
-WITH ${keep}, r${i}, ra${i}, rx${i}
-WHERE ra${i}.idx = 0 AND rx${i}.type = 'RegExpLiteral' AND ${patterned(`rx${i}`, patterns, "g")}
-MATCH (r${i})-[rb${i}:SON {key: 'arguments'}]->(rl${i})
-WITH ${keep}, r${i}, rb${i}, rl${i}
-WHERE rb${i}.idx = 1 AND rl${i}.type = 'StringLiteral' AND rl${i}.value = '${by}'
-MATCH (r${i})-[:SON {key: 'callee'}]->(rm${i})-[:SON {key: 'property'}]->(rp${i})
-WITH ${keep}, rm${i}, rp${i}
-WHERE rp${i}.name = 'replace'
-MATCH (rm${i})-[:SON {key: 'object'}]->(r${i + 1})`).join("\n")}
-WITH ${keep}, r3
-MATCH (r3)-[:REFERS_TO]->(vd)
+MATCH (tk) WHERE ${inside("tk", "t")}
+WITH ${keep}, t, count(CASE WHEN tk.type = 'CallExpression' THEN 1 END) AS calls, count(CASE WHEN tk.type = 'MemberExpression' THEN 1 END) AS members,
+  max(CASE WHEN tk.type = 'Identifier' AND tk.name <> 'test' AND tk.name <> 'replace' THEN tk.id END) AS xid,
+  list_sort(collect(CASE WHEN tk.type = 'CallExpression' OR tk.type = 'MemberExpression' THEN NULL ELSE lpad(cast(tk.startOffset, 'STRING'), 10, '0') + '|' + CASE
+    WHEN tk.type = 'Identifier' THEN CASE tk.name WHEN 'test' THEN 't' WHEN 'replace' THEN 'r' ELSE 'x' END
+    WHEN tk.type = 'StringLiteral' THEN CASE tk.value WHEN '@' THEN '1' WHEN ']' THEN '2' WHEN '' THEN '3' ELSE '?' END
+    WHEN tk.type = 'RegExpLiteral' THEN CASE WHEN ${patterned("tk", JSON_LEFT, "")} THEN 'L' WHEN ${patterned("tk", JSON_ESCAPES, "g")} THEN 'E' WHEN ${patterned("tk", JSON_VALUES, "g")} THEN 'V' WHEN ${patterned("tk", JSON_ARRAYS, "g")} THEN 'A' ELSE '?' END
+    ELSE '?' END END)) AS tokens
+WHERE calls = 4 AND members = 4 AND size(tokens) = 12
+WITH ${keep}, xid, list_reduce(list_transform(tokens, e -> substring(e, 12, size(e))), (a, b) -> a + b) AS whole
+WHERE whole = 'LtxrE1rV2rA3'
+MATCH (xi)-[:REFERS_TO]->(vd) WHERE xi.id = xid
 WITH ${keep}, vd`;
 const jsonRow = onlyThatValue(row("z", "'json'", "'only text that the json2 validator accepts'", `'${REASON.json}'`));
 /**
  * eval("(" + x + ")") that runs only when x passed the json2.js validator, the fallback for a missing JSON.parse: tested in
  * the guard itself, or in a function whose only statement returns the test of its first parameter.
  */
-export const validJson: PGCypher[] = [
-    { query: `${accepted}\nMATCH (t0) WHERE t0.id = z.id\nWITH k, g, br, z, t0\n${jsonTest("k, g, br, z")}\nWITH k, g, br, z, vd.id AS did, '' AS via\n${jsonRow}` },
-    {
-        query: `${accepted}
-MATCH (z)-[zc:CALLS]->(fn)
-WITH k, g, br, z, zc, fn
-WHERE zc.candidates = 1
-MATCH (z)-[za:SON {key: 'arguments'}]->(v)
-WITH k, g, br, z, fn, za, v
-WHERE za.idx = 0
-MATCH (v)-[:REFERS_TO]->(ad)
-WITH k, g, br, z, fn, ad
-MATCH (fn)-[fp:SON {key: 'params'}]->(pd)
-WITH k, g, br, z, fn, ad, fp, pd
-WHERE fp.idx = 0
-MATCH (fn)-[:SON {key: 'body'}]->(blk)
-WITH k, g, br, z, ad, pd, blk
-MATCH (blk)-[:SON {key: 'body'}]->(rs)
-WITH k, g, br, z, ad, pd, count(rs) AS stmts, max(rs.id) AS rid
-WHERE stmts = 1
-MATCH (rs) WHERE rs.id = rid
-WITH k, g, br, z, ad, pd, rs
-MATCH (rs)-[:SON {key: 'argument'}]->(t0)
-WITH k, g, br, z, ad, pd, t0
-${jsonTest("k, g, br, z, ad, pd")}
-WHERE vd.id = pd.id
-WITH k, g, br, z, ad.id AS did, '' AS via
+export const validJson: PGCypher = {
+    query: `${accepted}
+OPTIONAL MATCH (z)-[zc:CALLS]->(cf)
+WITH k, g, br, z, max(CASE WHEN zc.candidates = 1 THEN cf.id END) AS fid
+OPTIONAL MATCH (z)-[za:SON {key: 'arguments'}]->(v)
+WITH k, g, br, z, fid, za, v
+OPTIONAL MATCH (v)-[:REFERS_TO]->(ad)
+WITH k, g, br, z, fid, max(CASE WHEN za.idx = 0 THEN ad.id END) AS aid
+OPTIONAL MATCH (fn)-[fp:SON]->(fs) WHERE fn.id = fid
+WITH k, g, br, z, fid, aid, max(CASE WHEN fp.key = 'params' AND fp.idx = 0 THEN fs.id END) AS pid, max(CASE WHEN fp.key = 'body' THEN fs.id END) AS bid
+OPTIONAL MATCH (blk)-[:SON {key: 'body'}]->(rs) WHERE blk.id = bid
+WITH k, g, br, z, fid, aid, pid, count(rs) AS stmts, max(rs.id) AS rid
+OPTIONAL MATCH (rs)-[:SON {key: 'argument'}]->(ra) WHERE rs.id = rid
+WITH k, g, br, z, fid, aid, pid, CASE WHEN fid IS NULL THEN z.id WHEN stmts = 1 THEN ra.id END AS tid0
+MATCH (t0) WHERE t0.id = tid0
+WITH k, g, br, z, fid, aid, pid, t0
+${jsonTest("k, g, br, z, fid, aid, pid")}
+WHERE fid IS NULL OR vd.id = pid
+WITH k, g, br, z, CASE WHEN fid IS NULL THEN vd.id ELSE aid END AS did, '' AS via
+WHERE did IS NOT NULL
 ${jsonRow}`,
-    },
-];
+};
 
 /**
  * location.hash behind a test that the value starts with "<" (/^\s*<.../.test(x)): the HTML branch of a $()-like helper that

@@ -6,7 +6,7 @@ import { exclusions } from "../lib/env.pgq";
 
 /** URL-derived value reaches a JavaScript execution sink */
 export const sink: PGSelector = {
-    interceptors: [...interceptors, ...validJson],
+    interceptors: [...interceptors, validJson],
     exclusions,
     from: [urlRead, windowName],
     mode: "deep",
