@@ -1,4 +1,4 @@
-// Same-origin positions. A generic attribute setter, with the template one call before it.
+// Same-origin positions. A generic attribute setter whose only caller sets href, with the template one call before it.
 function set(el, k, r) { null == r ? el.removeAttribute(k) : el.setAttribute(k, r); }
 var id = window.newsId;
 set(a, "href", `/article/${id}${location.search}`);

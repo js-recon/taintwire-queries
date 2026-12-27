@@ -4,9 +4,9 @@
     "path: after \"/\", URI-component encoded [barrier]",
     "path: after \"/\", as a number [barrier]",
     "path: after \"/app/\" [barrier]",
-    "path: after \"/article/…\", in location.search",
+    "path: after \"/article/…\", in location.search [barrier]",
     "path: after \"/login?redirect=\" [barrier]",
-    "query: after \"/article/…\", in location.search",
+    "query: after \"/article/…\", in location.search [barrier]",
     "query: after \"/login?redirect=\" [barrier]",
     "query: after \"https://…/…\", in location.search [barrier]"
 ]

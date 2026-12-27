@@ -1,0 +1,6 @@
+[
+    "image: src of an image [barrier]",
+    "origin: after \"//stats.example.com/pixel.gif?ref=\", URI-component encoded",
+    "query: after \"//stats.example.com/pixel.gif?ref=\", URI-component encoded",
+    "query: after \"?r=\", URI-component encoded"
+]

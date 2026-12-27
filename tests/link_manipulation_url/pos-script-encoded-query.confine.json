@@ -1,0 +1,4 @@
+[
+    "origin: after \"https://tags.example.com/loader.js?id=\", URI-component encoded",
+    "query: after \"https://tags.example.com/loader.js?id=\", URI-component encoded"
+]

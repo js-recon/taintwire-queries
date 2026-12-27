@@ -220,21 +220,53 @@ WITH DISTINCT k`;
 /**
  * path / query / fragment / origin at the last string join on the path. `kinds` are a barrier for the rule, except
  * that on a resource URL (src, data) only the fragment is: a fixed host still serves what the path or query picks.
+ * The second query is for a setAttribute whose name the caller fixes (callerNavigates).
  */
-const urlPosition = (kinds: Kind[]): PGCypher => {
+const urlPosition = (kinds: Kind[]): PGCypher[] => {
     const onResource = kinds.filter((k) => RESOURCE.includes(k));
-    const why =
-        onResource.length === kinds.length
-            ? kindBarrier("kind", kinds)
-            : `CASE WHEN ${resourceSink} THEN ${kindBarrier("kind", onResource)} ELSE ${kindBarrier("kind", kinds)} END`;
-    return {
-        query: `${shape(urlSink)}
+    const rows = (sink: string, why: string): PGCypher => ({
+        query: `${shape(sink)}
 UNWIND ${pga.list(URL_KINDS.map(([k]) => k))} AS kind
 WITH cid, file, line, col, pre, mark, fixed, within, kind
 WHERE ${URL_KINDS.map(([k, re]) => `(kind = '${k}' AND regexp_full_match(pre, '${re}'))`).join("\n   OR ")}
 RETURN cid AS id, kind, ${text} AS text${barrier(why)}, file, line, col`,
-    };
+    });
+    if (onResource.length === kinds.length) return [rows(urlSink, kindBarrier("kind", kinds))];
+    const generic = rows(urlSink, `CASE WHEN ${resourceSink} THEN ${kindBarrier("kind", onResource)} ELSE ${kindBarrier("kind", kinds)} END`);
+    // path and origin are a barrier at navigation sinks only, and only those have the computed attribute name
+    return kinds.includes("path") ? [generic, rows(callerNavigates, kindBarrier("kind", kinds))] : [generic];
 };
+
+/**
+ * setAttribute(name, v) in a function that takes the name as a parameter (a DOM runtime's own attribute setter). The sink
+ * alone doesn't tell a link from a resource, so resourceSink counts it as one. Here the call through which $path enters the
+ * function passes a literal navigation attribute (setAttr(el, "href", v)), the parameter is never reassigned, and no other
+ * call of the function gets a value of this flow. srcdoc and on* are no navigation attributes: they take HTML and code.
+ * shortcut: a call that another source reaches is not seen (one finding per sink); upgrade with a finding per call.
+ */
+const callerNavigates = `MATCH (zrc:CallExpression)-[zri:SON {key: 'arguments'}]->(k) WHERE k.id = $sink
+WITH k, zrc, zri
+MATCH (zrc)-[zrj:SON {key: 'arguments'}]->(zrn)
+WITH k, zrc, zri, zrj, zrn
+WHERE zri.idx = 1 AND zrj.idx = 0 AND zrn.type = 'Identifier'
+MATCH (zrc)-[:SON {key: 'callee'}]->(zrm)-[:SON {key: 'property'}]->(zrq)
+WITH k, zrn, zrq
+WHERE zrq.name = 'setAttribute'
+MATCH (zrn)-[:REFERS_TO]->(zrd)
+WITH k, zrd
+MATCH (zrd)<-[zrg:SON {key: 'params'}]-(zrf)
+WITH k, zrd, zrf, zrg.idx AS pos
+OPTIONAL MATCH (zrd)<-[:WRITES]-(zrw)
+WITH k, zrf, pos, count(zrw) AS writes
+WHERE writes = 0
+MATCH (zrf)<-[:CALLS]-(zrz)
+WITH k, pos, zrz
+MATCH (zrz)-[zry:SON {key: 'arguments'}]->(zrv)
+WITH k, zrz.id AS call, max(CASE WHEN zrv.id IN $path THEN 1 ELSE 0 END) AS onPath, max(CASE WHEN zrv.id IN $flow THEN 1 ELSE 0 END) AS inFlow,
+  max(CASE WHEN zry.idx = pos AND zrv.type = 'StringLiteral' AND ${oneOf("zrv.value", ["href", "action", "formaction"])} THEN 1 ELSE 0 END) AS navigates
+WITH k, sum(onPath * navigates) AS good, sum(inFlow) + sum(onPath) - 2 * sum(onPath * navigates) AS other
+WHERE good = 1 AND other = 0
+WITH DISTINCT k`;
 
 /** The sink is the first argument of $()/jQuery(). */
 const jquerySink = `MATCH (k) WHERE k.id = $sink
@@ -417,11 +449,11 @@ const elementOf = (e: string, tags: string[], lookup: boolean) => `(${e}.type = 
  AND EXISTS { MATCH (${e})-[:REFERS_TO]->(zed)<-[:WRITES]-(zew)-[zek:SON]->(zev) WHERE zek.key IN ['right', 'init'] AND ${madeElement("zev", tags)} }
  AND NOT EXISTS { MATCH (${e})-[:REFERS_TO]->(zfd)<-[:WRITES]-(zfw)
    WHERE NOT EXISTS { MATCH (zfw)-[zfk:SON]->(zfv) WHERE zfk.key IN ['right', 'init'] AND ${lookup ? `(${madeElement("zfv", tags)} OR ${lookupElement("zfv")})` : madeElement("zfv", tags)} } })`;
-/** el.<prop> = v on an element of `tags`. */
+/** el.<prop> = v on an element of `tags`, also right where it is made: new Image().src = v. */
 const elementWrite = (props: string[], tags: string[], lookup: boolean, kind: Kind, text: string, kinds: Kind[]): PGCypher => ({
     query: `MATCH (k) WHERE k.id = $sink
 MATCH (a:AssignmentExpression)-[:SON {key: 'right'}]->(k), (a)-[:SON {key: 'left'}]->(l:MemberExpression)-[:SON {key: 'property'}]->(lp:Identifier), (l)-[:SON {key: 'object'}]->(e)
-WHERE lp.name IN ${pga.list(props)} AND ${elementOf("e", tags, lookup)}
+WHERE lp.name IN ${pga.list(props)} AND (${madeElement("e", tags)} OR ${elementOf("e", tags, lookup)})
 RETURN a.id AS id, '${kind}' AS kind, '${text}' AS text${literalBarrier(kind, kinds)}, ${pga.loc("a")}`,
 });
 /** HTML sinks: innerHTML of a <style> element. A raw-text element: the fragment parser reads it all as text, even "</style>". */
@@ -541,7 +573,7 @@ RETURN c.id AS id, 'attribute' AS kind, 'setAttribute name always holds a fixed 
 // Each list takes the kinds that are a barrier for the rule (lib/barriers.pgq): the same kinds are reported either
 // way, and only those get a `barrier` reason.
 /** URL sinks (navigation, links, requests, history): where in the URL the value lands, and sinks that confine it. */
-export const confinements = (kinds: Kind[]): PGCypher[] => [urlPosition(kinds), historySink(kinds), pinnedPostMessage(kinds), ownTarget(kinds)];
+export const confinements = (kinds: Kind[]): PGCypher[] => [...urlPosition(kinds), historySink(kinds), pinnedPostMessage(kinds), ownTarget(kinds)];
 /** jQuery $() sinks: a selector string, not HTML. */
 export const selectorConfinements = (kinds: Kind[]): PGCypher[] => [selectorPosition(kinds), hashSelector(kinds)];
 /** postMessage sinks: a pinned target origin. */
