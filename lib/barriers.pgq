@@ -5,15 +5,21 @@
 // `suppressed` / `suppressReason` for it.
 //
 // What is NOT a barrier, and why:
-//   guards, checks, gate, message-auth   a condition a payload may satisfy (contains "http:", reads e.origin)
+//   guards, checks, gate, message-auth   a condition a payload may satisfy (contains "http:", reads e.origin). The
+//                                        exceptions are rows of their own, on the accepting branch only: the value equals
+//                                        a fixed string (allowlist), passed the json2 validator (json), can't start with
+//                                        "<" (hash), or the branch is server side only (gate)
+//   check: matches /^...$/               an anchored format (a UUID, digits, [\w-]+) still lets the attacker pick a session,
+//                                        an account or a container id
 //   url-encoded                          where it lands decides: "//" + encodeURIComponent(t) is another host. The
 //                                        confinement kinds read the encoded part (⊕) by position instead
 //   html escaper (escapeHtml, ...)       an escaped value in a URL attribute can still be javascript:
 //   number formatter (formatMoney, ...)  the tainted part may be its format or symbol argument
 //   allowlisted, with any other check    x.includes("a") || (x = "d") keeps "<a ...>"
 //   path / origin on a request           "../" after a fixed path reaches another endpoint
-//   path / origin / query on a resource  a fixed host still serves the script, container or callback the value picks
-//   host                                 the page's own host, but the value may still be HTML or a URL part
+//   path / origin / query on a resource  a fixed host still serves the script, container or callback the value picks, also
+//                                        when the value is percent-encoded (loader.js?id=<any id>)
+//   host                                 the page's own host, but a host can hold quotes (new URL keeps a " and a ' in it)
 // A row that has a barrier wins over the same row without one (taintwire keeps the barrier when it deduplicates),
 // so a query may return a cheap generic row and a stricter barrier row for the same node.
 import { pga } from "./pga.pgq";
@@ -102,6 +108,9 @@ export const REASON = {
     regex: "every regex metacharacter is escaped before the regex sink",
     fixed: "only fixed alternatives are captured",
     allowlist: "the value is replaced unless it is a key of a fixed table or equals a fixed value",
+    oneOf: "the sink runs only when the value equals one of the strings the code fixes, and stores that value",
+    json: "the code that runs holds only text the json2 validator accepted: JSON data, with no name, call or operator",
+    hashNoHtml: "the sink runs only for a value that starts with <, and location.hash is empty or starts with #",
     selfMatch: "the value is only the subject of the regex, assigned to the pattern variable after the pattern is built",
     ownTable: "the key picks a callback this code stored under a random id, or an inherited Object.prototype method",
     detached: "the element belongs to a separate document made by createHTMLDocument, so its href navigates nothing",
@@ -121,5 +130,6 @@ export const REASON = {
     stringifyClone: "the parsed text is the output of JSON.stringify, a deep copy: the value is encoded as JSON, so it can add no keys",
     lookupKey: "the value only picks which stored item is read (getItem key): the parsed text is what the app stored, not the value",
     styleRestore: "the value is the earlier inline style of the same element, read and written back to the same property",
+    serverOnly: "the sink runs only where window is undefined, in server-side rendering: no browser has a page URL there",
     calledClobber: "the clobbered value is called on the way: a DOM element or collection is not a function, so the call throws before the sink",
 } as const;

@@ -1,0 +1,8 @@
+[
+    "check: matches /^[\\],:{}\\s\\u2028\\u2029]*$/",
+    "check: matches /^\\s*$/",
+    "if: must be true",
+    "json: only text that the json2 validator accepts [barrier]",
+    "string: after \"(\"",
+    "string: before \")\""
+]

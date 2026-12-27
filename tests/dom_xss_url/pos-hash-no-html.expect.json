@@ -1,0 +1,4 @@
+[
+    "hash: location.hash never starts with < [barrier]",
+    "ternary: must be true"
+]

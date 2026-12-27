@@ -1,0 +1,7 @@
+[
+    "gate: must be true",
+    "string: after \"<b>\"",
+    "string: after \"window.base=\"\"",
+    "string: before \"\";\"",
+    "string: before \"</b>\""
+]

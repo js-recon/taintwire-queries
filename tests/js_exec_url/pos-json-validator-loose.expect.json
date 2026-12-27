@@ -1,0 +1,5 @@
+[
+    "if: must be true",
+    "string: after \"(\"",
+    "string: before \")\""
+]

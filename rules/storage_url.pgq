@@ -1,7 +1,7 @@
 import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { urlReadNoHref, wholeUrlRead } from "../lib/sources.pgq";
 import { storageSinks } from "../lib/sinks.pgq";
-import { interceptors } from "../lib/interceptors.pgq";
+import { fixedValue, interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
 import { NONE, REASON } from "../lib/barriers.pgq";
@@ -29,7 +29,7 @@ RETURN zk.id AS id, 'key' AS kind, 'a tracking, debug, log-level or version key'
 
 /** URL-derived value written to a cookie or web storage */
 export const sink: PGSelector = {
-    interceptors: [...interceptors, settingKey],
+    interceptors: [...interceptors, settingKey, ...fixedValue],
     exclusions,
     confinements: confinements(NONE),
     from: urlReadNoHref,

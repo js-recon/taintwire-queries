@@ -17,6 +17,10 @@
 //   sanitizers: a call on the way to the sink ($path) that limits what the value can hold (kind sanitizer): it
 //           becomes a number, is HTML-escaped, URL-encoded or regex-escaped, or only fixed alternatives are captured.
 //
+//   allowlist, json, hash, gate "server side only": guards that no payload can pass or use, each its own query for the rules
+//           that list it (fixedValue, validJson, hashIsNoHtml, serverOnly). Built on `accepted`: the condition must hold,
+//           not only be one of several, and the sink is on its accepting branch.
+//
 // The walk from the guard to the sink stays in one function, so a check in an outer function doesn't count for a
 // callback that runs later.
 import type { PGCypher } from "@js-recon/taintwire";
@@ -425,13 +429,12 @@ ${row("lg", "'sanitizer'", resetText, `'${REASON.allowlist}'`)}`,
  */
 // From the $path node, one path per MATCH, filters after the WITH: planned as one pattern, Ladybug started from every
 // assignment in the graph (2 min a finding on an 800 MB graph).
-const allowlistReset = (b: boolean): PGCypher => {
-    const bindings = [
-        `MATCH (x:Identifier) WHERE x.id IN $path
+const resetBindings = [
+    `MATCH (x:Identifier) WHERE x.id IN $path
 WITH x
 MATCH (x)-[:REFERS_TO]->(d:Identifier)<-[:REFERS_TO]-${reset}
 ${resetSteps("x, ", " AND a.file = x.file AND a.endOffset < x.startOffset")}`,
-        `MATCH (x:CallExpression) WHERE x.id IN $path
+    `MATCH (x:CallExpression) WHERE x.id IN $path
 WITH x
 MATCH (x)-[:CALLS]->(fn)
 WITH DISTINCT fn
@@ -439,10 +442,46 @@ MATCH (fn)-[:SON {key: 'params'}]->(d:Identifier)
 WITH DISTINCT d
 MATCH (d)<-[:REFERS_TO]-${reset}
 ${resetSteps("", "")}`,
-    ];
-    const rows = b ? [resetRow(b), ...strictResetRows] : [resetRow(b)];
-    return { query: bindings.flatMap((m) => rows.map((r) => `${m}\n${r}`)).join("\nUNION\n") };
-};
+];
+const resetQuery = (rows: string[]): PGCypher => ({ query: resetBindings.flatMap((m) => rows.map((r) => `${m}\n${r}`)).join("\nUNION\n") });
+const allowlistReset = (b: boolean): PGCypher => resetQuery(b ? [resetRow(b), ...strictResetRows] : [resetRow(b)]);
+/**
+ * The same reset, with the check in the bundle's own hasOwnProperty wrapper: has(table, x) || (x = "default"), where has is
+ * one function that only returns {}.hasOwnProperty.call(o, k) on its own two parameters.
+ */
+export const ownKeyReset: PGCypher = resetQuery([
+    `WITH DISTINCT al, lg, v, tst
+WHERE tst.type = 'CallExpression'
+MATCH (tst)-[hc:CALLS]->(hf)
+WITH al, lg, v, tst, hc, hf
+WHERE hc.candidates = 1
+MATCH (hf)-[:SON {key: 'body'}]->(hb)
+WITH al, lg, v, tst, hf, hb
+OPTIONAL MATCH (hb)-[:SON {key: 'body'}]->(hr)
+WITH al, lg, v, tst, hf, hb, hr
+OPTIONAL MATCH (hr)-[:SON {key: 'argument'}]->(ha)
+WITH al, lg, v, tst, hf, hb, count(hr) AS stmts, max(ha.id) AS rid
+WITH al, lg, v, tst, hf, CASE WHEN stmts = 0 THEN hb.id WHEN stmts = 1 THEN rid END AS cid
+MATCH (hx:CallExpression) WHERE hx.id = cid
+WITH al, lg, v, tst, hf, hx
+MATCH (hx)-[:SON {key: 'callee'}]->(hm)-[:SON {key: 'property'}]->(hp)
+WITH al, lg, v, tst, hf, hx, hm, hp
+WHERE hp.name = 'call'
+MATCH (hm)-[:SON {key: 'object'}]->(ho)-[:SON {key: 'property'}]->(hop)
+WITH al, lg, v, tst, hf, hx, hop
+WHERE hop.name = 'hasOwnProperty'
+MATCH (hx)-[hi:SON {key: 'arguments'}]->(hk)
+WITH al, lg, v, tst, hf, hi, hk
+MATCH (hk)-[:REFERS_TO]->(hd)
+WITH al, lg, v, tst, hf, hi, hd
+MATCH (hf)-[pi:SON {key: 'params'}]->(hd)
+WITH al, lg, v, tst, count(CASE WHEN pi.idx = hi.idx THEN 1 END) AS passed
+WHERE passed = 2
+MATCH (tst)-[ti:SON {key: 'arguments'}]->(targ)
+WITH DISTINCT al, lg, v, ti, targ
+WHERE ti.idx = 1 AND targ.type = 'Identifier' AND targ.name = al.name
+${row("lg", "'sanitizer'", resetText, `'${REASON.allowlist}'`)}`,
+]);
 
 // The URL parts of an anchor: reading them back is all a URL resolver does with the element.
 const URL_PARTS = pga.list(["href", "hostname", "host", "protocol", "port", "pathname", "search", "hash", "origin", "username", "password"]);
@@ -500,6 +539,300 @@ WHERE hip.name = 'implementation'
         WHERE zcp.name = 'appendChild' AND zpp.name IN ['head', 'body'] } }
 ${row("a", "'detached'", "'href of an element in a createHTMLDocument document'", when(b, `'${REASON.detached}'`))}`,
 });
+
+/** w holds n and is another node. */
+const around = (w: string, n: string) => `${inside(n, w)} AND ${w}.id <> ${n}.id`;
+/** Not a node of the logical operator `op`. */
+const notOp = (z: string, op: string) => `NOT (${z}.type = 'LogicalExpression' AND ${z}.operator = '${op}')`;
+/**
+ * z: one condition that must hold for the sink to run. The sink k is on the accepting side of the guard g (the consequent
+ * of an if or ternary, or the right of &&), and z is its test, or a part of it that only && joins to the rest. A part
+ * under || or ! is no condition by itself, so it is not a z. Starts from the guard tests in $found, so a query built on
+ * it goes after the guard queries.
+ */
+const accepted = `MATCH (k) WHERE k.id = $sink
+MATCH (t) WHERE t.id IN $found
+WITH k, t
+MATCH (t)<-[gt:SON]-(g)
+WITH k, t, gt, g
+WHERE (gt.key = 'test' AND g.type IN ['IfStatement', 'ConditionalExpression']) OR (gt.key = 'left' AND g.type = 'LogicalExpression' AND g.operator = '&&')
+MATCH (g)-[b:SON]->(br)
+WITH k, t, g, b, br
+WHERE b.key IN ['consequent', 'right'] AND ${holds("br")} AND ${sameFunction("g")}
+WITH DISTINCT k, t, g, br
+MATCH (z) WHERE ${inside("z", "t")}
+WITH k, g, br, t, z
+OPTIONAL MATCH (w) WHERE ${inside("w", "t")} AND ${around("w", "z")} AND ${notOp("w", "&&")}
+WITH k, g, br, z, count(w) AS outer
+WHERE outer = 0 AND ${notOp("z", "&&")}
+WITH DISTINCT k, g, br, z`;
+
+/**
+ * The sink runs only where `window` is undefined: server-side rendering code left in the browser bundle. A page URL and
+ * an HTML parser don't exist there. Not for rules whose sink also exists in a worker (eval, importScripts), where window
+ * is undefined and the script's own URL is a location.
+ */
+export const serverOnly: PGCypher = {
+    query: `${accepted}
+MATCH (z)-[zx:SON]->(u)
+WITH z, zx, u
+WHERE z.type = 'BinaryExpression' AND u.type = 'UnaryExpression' AND u.operator = 'typeof'
+MATCH (u)-[:SON {key: 'argument'}]->(a)
+WITH z, zx, a
+WHERE a.name = 'window' AND ${pga.isGlobal("a")}
+MATCH (z)-[zy:SON]->(l)
+WITH z, zx, zy, l
+WHERE zx.key <> zy.key AND l.type = 'StringLiteral'
+  AND ((z.operator IN ['===', '=='] AND l.value = 'undefined') OR (l.value = 'u' AND ((z.operator = '>' AND zx.key = 'left') OR (z.operator = '<' AND zx.key = 'right'))))
+${row("z", "'gate'", "'server side only: window is undefined'", `'${REASON.serverOnly}'`)}`,
+};
+
+/** The fixed property that a member read x.p / x[1] names, else NULL. */
+const fixedProp = (m: string, q: string) =>
+    `CASE WHEN ${m}.type = 'MemberExpression' AND (${m}.props CONTAINS '"computed":false' OR ${q}.type = 'NumericLiteral' OR ${q}.type = 'StringLiteral') THEN coalesce(${q}.name, cast(${q}.value, 'STRING')) END`;
+/**
+ * What reaches the sink is the checked value and fixed text, nothing else; ends in `row`. Goes on from k (the sink), g, br,
+ * z (the accepted condition), did (the binding d that z compares) and via ('', or the property when z compares d.p). Every
+ * name inside k is d, a name written once with a string literal, or the function encodeURIComponent / String; k holds
+ * nothing but names, strings, + and those calls. From the start of the guard to the end of its accepting branch d isn't
+ * written, or, when z compares d.p, only by one d = d.p before the sink.
+ */
+// did and via come from an aggregate; as UNWIND variables, or the binder inlines them into the counts here (nested aggregation).
+const onlyThatValue = (row: string) => `UNWIND [did] AS want
+UNWIND [via] AS prop
+WITH DISTINCT k, g, br, z, want, prop
+MATCH (u) WHERE ${inside("u", "k")}
+WITH k, g, br, z, want, prop, u
+OPTIONAL MATCH (u)-[:REFERS_TO]->(ud)
+WITH k, g, br, z, want, prop, u, ud
+OPTIONAL MATCH (ud)<-[:WRITES]-(uw)
+WITH k, g, br, z, want, prop, u, ud, uw
+OPTIONAL MATCH (uw)-[:SON {key: 'init'}]->(ui)
+WITH k, g, br, z, want, prop, u, ud, count(uw) AS writes, count(CASE WHEN ui.type = 'StringLiteral' THEN 1 END) AS fixed
+WITH k, g, br, z, want, prop, count(CASE WHEN ud.id = want THEN 1 END) AS same,
+  count(CASE WHEN u.type = 'Identifier' THEN CASE WHEN ud.id = want OR (writes = 1 AND fixed = 1) OR (ud IS NULL AND (u.name = 'encodeURIComponent' OR u.name = 'String')) THEN NULL ELSE 1 END
+    WHEN u.type = 'StringLiteral' OR u.type = 'TemplateLiteral' OR u.type = 'TemplateElement' OR u.type = 'BinaryExpression' OR u.type = 'CallExpression' THEN NULL ELSE 1 END) AS other
+WHERE same > 0 AND other = 0
+MATCH (d) WHERE d.id = want
+WITH k, g, br, z, prop, d
+OPTIONAL MATCH (d)<-[:WRITES]-(dw)
+WITH k, g, br, z, prop, d, dw
+OPTIONAL MATCH (dw)-[:SON {key: 'right'}]->(dr)
+WITH k, g, br, z, prop, d, dw, dr
+OPTIONAL MATCH (dr)-[:SON {key: 'property'}]->(dq)
+WITH k, g, br, z, prop, d, dw, dr, dq
+OPTIONAL MATCH (dr)-[:SON {key: 'object'}]->(ds)
+WITH k, g, br, z, prop, d, dw, dr, dq, ds
+OPTIONAL MATCH (ds)-[:REFERS_TO]->(dsd)
+WITH z, prop, count(CASE WHEN dw.file = g.file AND dw.startOffset >= g.startOffset AND dw.endOffset <= br.endOffset THEN 1 END) AS changed,
+  count(CASE WHEN dw.file = g.file AND dw.startOffset >= br.startOffset AND dw.endOffset < k.startOffset AND dw.operator = '=' AND dsd.id = d.id AND ${fixedProp("dr", "dq")} = prop THEN 1 END) AS taken
+WHERE (prop = '' AND changed = 0) OR (prop <> '' AND changed = 1 AND taken = 1)
+${row}`;
+
+/** x === "a" || x === "b": every part that only || joins compares the same value, a name or a member of one, with a string literal. */
+const equalsFixed = `${accepted}
+MATCH (l) WHERE ${inside("l", "z")}
+WITH k, g, br, z, l
+OPTIONAL MATCH (w) WHERE ${inside("w", "z")} AND ${around("w", "l")} AND ${notOp("w", "||")}
+WITH k, g, br, z, l, count(w) AS outer
+WHERE outer = 0 AND ${notOp("l", "||")}
+MATCH (l)-[:SON]->(lv)
+WITH k, g, br, z, l, lv
+OPTIONAL MATCH (lv)-[:REFERS_TO]->(ld)
+WITH k, g, br, z, l, lv, ld
+OPTIONAL MATCH (lv)-[:SON {key: 'property'}]->(lq)
+WITH k, g, br, z, l, lv, ld, lq
+OPTIONAL MATCH (lv)-[:SON {key: 'object'}]->(lo)
+WITH k, g, br, z, l, lv, ld, lq, lo
+OPTIONAL MATCH (lo)-[:REFERS_TO]->(lod)
+WITH k, g, br, z, l, max(coalesce(ld.id, CASE WHEN ${fixedProp("lv", "lq")} IS NOT NULL THEN lod.id END)) AS ldid, max(CASE WHEN ld IS NULL THEN ${fixedProp("lv", "lq")} END) AS lprop, count(CASE WHEN lv.type = 'StringLiteral' THEN 1 END) AS strings
+WITH k, g, br, z, count(l) AS n, count(CASE WHEN l.type = 'BinaryExpression' AND (l.operator = '===' OR l.operator = '==') AND strings = 1 AND ldid IS NOT NULL THEN 1 END) AS strict,
+  count(DISTINCT ldid + '|' + coalesce(lprop, '')) AS names, max(ldid) AS did, max(coalesce(lprop, '')) AS via
+WHERE n = strict AND names = 1`;
+
+/**
+ * list.some((item) => item.code === x), list.some((item) => item === x) or list.includes(x), with list an array literal,
+ * followed back over at most 4 FLOWS_TO hops (a module export), whose elements are string literals (or objects with a
+ * string literal at the compared property).
+ * shortcut: a later list.push(v) is not seen; upgrade if an allowlist turns out to be extended at run time.
+ */
+const inFixedList = `${accepted}
+MATCH (z)-[:SON {key: 'callee'}]->(m)-[:SON {key: 'property'}]->(mp)
+WITH k, g, br, z, m, mp
+WHERE z.type = 'CallExpression' AND mp.name IN ['some', 'includes']
+MATCH (z)-[za:SON {key: 'arguments'}]->(x)
+WITH k, g, br, z, m, mp, za, x
+WHERE za.idx = 0
+// the callback's comparison: its body, or the one return of its block
+OPTIONAL MATCH (x)-[:SON {key: 'params'}]->(pd)
+WITH k, g, br, z, m, mp, x, pd
+OPTIONAL MATCH (x)-[:SON {key: 'body'}]->(b0)
+WITH k, g, br, z, m, mp, x, pd, b0
+OPTIONAL MATCH (b0)-[:SON {key: 'body'}]->(rs)
+WITH k, g, br, z, m, mp, x, pd, b0, rs
+OPTIONAL MATCH (rs)-[:SON {key: 'argument'}]->(ra)
+WITH k, g, br, z, m, mp, x, pd, b0, count(rs) AS stmts, max(ra.id) AS rid
+WITH k, g, br, z, m, mp, x, pd, CASE WHEN b0.type = 'BlockStatement' THEN CASE WHEN stmts = 1 THEN rid END ELSE b0.id END AS cmpId
+OPTIONAL MATCH (cmp:BinaryExpression) WHERE cmp.id = cmpId
+WITH k, g, br, z, m, mp, x, pd, cmp
+OPTIONAL MATCH (cmp)-[:SON]->(cs)
+WITH k, g, br, z, m, mp, x, pd, cmp, cs
+OPTIONAL MATCH (cs)-[:REFERS_TO]->(csd)
+WITH k, g, br, z, m, mp, x, pd, cmp, cs, csd
+OPTIONAL MATCH (cs)-[:SON {key: 'object'}]->(co)
+WITH k, g, br, z, m, mp, x, pd, cmp, cs, csd, co
+OPTIONAL MATCH (co)-[:REFERS_TO]->(cod)
+WITH k, g, br, z, m, mp, x, pd, cmp, cs, csd, cod
+OPTIONAL MATCH (cs)-[:SON {key: 'property'}]->(cp)
+WITH k, g, br, z, m, mp, x, pd, cmp, cs, csd, cod, cp
+OPTIONAL MATCH (x)-[:REFERS_TO]->(xd)
+WITH k, g, br, z, m, mp.name AS method, max(xd.id) AS arg, max(CASE WHEN csd.id <> pd.id THEN csd.id END) AS free,
+  max(CASE WHEN csd.id = pd.id THEN '' WHEN cod.id = pd.id AND cs.props CONTAINS '"computed":false' THEN cp.name END) AS prop, max(cmp.operator) AS op
+WITH k, g, br, z, m, CASE WHEN method = 'includes' THEN '' ELSE prop END AS prop, CASE WHEN method = 'includes' THEN arg WHEN op = '===' OR op = '==' THEN free END AS did
+WHERE did IS NOT NULL AND prop IS NOT NULL
+MATCH (m)-[:SON {key: 'object'}]->(f0)
+WITH k, g, br, z, did, prop, f0
+OPTIONAL MATCH (f0)<-[:FLOWS_TO]-(f1)
+WITH k, g, br, z, did, prop, f0, f1
+OPTIONAL MATCH (f1)<-[:FLOWS_TO]-(f2)
+WITH k, g, br, z, did, prop, f0, f1, f2
+OPTIONAL MATCH (f2)<-[:FLOWS_TO]-(f3)
+WITH k, g, br, z, did, prop, f0, f1, f2, f3
+OPTIONAL MATCH (f3)<-[:FLOWS_TO]-(f4)
+WITH DISTINCT k, g, br, z, did, prop, coalesce(f4.id, f3.id, f2.id, f1.id, f0.id) AS lid
+MATCH (li) WHERE li.id = lid
+WITH k, g, br, z, did, prop, li
+OPTIONAL MATCH (li)-[:SON {key: 'elements'}]->(el)
+WITH k, g, br, z, did, prop, li, el
+OPTIONAL MATCH (el)-[:SON {key: 'properties'}]->(ep)
+WITH k, g, br, z, did, prop, li, el, ep
+OPTIONAL MATCH (ep)-[:SON {key: 'key'}]->(ek)
+WITH k, g, br, z, did, prop, li, el, ep, ek
+OPTIONAL MATCH (ep)-[:SON {key: 'value'}]->(ev)
+WITH k, g, br, z, did, prop, li, el, count(CASE WHEN ek.name = prop AND ev.type = 'StringLiteral' THEN 1 END) AS named
+WITH k, g, br, z, did, li, count(el) AS n, count(CASE WHEN (prop = '' AND el.type = 'StringLiteral') OR (prop <> '' AND el.type = 'ObjectExpression' AND named = 1) THEN 1 END) AS fixed
+WITH k, g, br, z, did, '' AS via, count(li) AS lists, count(CASE WHEN li.type = 'ArrayExpression' AND n > 0 AND n = fixed THEN 1 END) AS good
+WHERE lists = good`;
+
+/** The sink runs only when the value equals one of a few strings the code fixes, and it is that value which is stored. */
+const fixedRow = row("z", "'allowlist'", "'only a value the code fixes'", `'${REASON.oneOf}'`);
+export const fixedValue: PGCypher[] = [equalsFixed, inFixedList].map((check) => ({ query: `${check}\n${onlyThatValue(fixedRow)}` }));
+
+// The regexes of the json2.js validator, as json2 / jQuery and as the Closure library write them, read off props without
+// its backslashes and quotes (neither survives Ladybug's string escaping). After every string, number, true, false and
+// null became "]" and every "[" that opens an array is gone, only ],:{} and spaces may be left: no name, call or operator.
+const plain = (r: string) => `replace(replace(${r}.props, '\\\\', ''), '"', '')`;
+const patterned = (r: string, patterns: string[], flags: string) => `(${patterns.map((p) => `${plain(r)} CONTAINS 'pattern:${p},flags:${flags}}'`).join(" OR ")})`;
+const JSON_LEFT = ["^[],:{}s]*$", "^[],:{}su2028u2029]*$"];
+const JSON_STEPS: [string[], string][] = [
+    [["(?:^|:|,)(?:s*[)+", "(?:^|:|,)(?:[su2028u2029]*[)+"], ""],
+    [["[^nr]*|true|false|null|-?d+(?:.d*)?(?:[eE][+-]?d+)?", "(?:[^nru2028u2029x00-x08x0a-x1f]*|true|false|null|-?d+(?:.d*)?(?:[eE][+-]?d+)?)[su2028u2029]*(?=:|,|]|}|$)"], "]"],
+    [["(?:[/bfnrt]|u[0-9a-fA-F]{4})", "[/bfnrtu]"], "@"],
+];
+/** From t0 to vd, the binding whose text the validator accepts: /^[...]*$/.test(x.replace(...).replace(...).replace(...)), also as `blank ? false : <test>`. */
+const jsonTest = (keep: string) => `OPTIONAL MATCH (t0)-[:SON {key: 'consequent'}]->(tc)
+WITH ${keep}, t0, tc
+OPTIONAL MATCH (tc)-[:SON {key: 'argument'}]->(tca)
+WITH ${keep}, t0, tc, tca
+OPTIONAL MATCH (t0)-[:SON {key: 'alternate'}]->(ta)
+WITH ${keep}, CASE WHEN ta IS NULL THEN t0.id WHEN (tc.type = 'NumericLiteral' AND cast(tc.value, 'STRING') = '0') OR (tc.type = 'BooleanLiteral' AND cast(tc.value, 'STRING') = 'false')
+  OR (tc.type = 'UnaryExpression' AND tc.operator = '!' AND tca.type = 'NumericLiteral' AND cast(tca.value, 'STRING') = '1') THEN ta.id END AS tid
+MATCH (t:CallExpression) WHERE t.id = tid
+WITH ${keep}, t
+MATCH (t)-[:SON {key: 'callee'}]->(tm)-[:SON {key: 'property'}]->(tp)
+WITH ${keep}, t, tm, tp
+WHERE tp.name = 'test'
+MATCH (tm)-[:SON {key: 'object'}]->(tr)
+WITH ${keep}, t, tr
+WHERE tr.type = 'RegExpLiteral' AND ${patterned("tr", JSON_LEFT, "")}
+MATCH (t)-[:SON {key: 'arguments'}]->(r0)
+${JSON_STEPS.map(([patterns, by], i) => `WITH ${keep}, r${i}
+MATCH (r${i})-[ra${i}:SON {key: 'arguments'}]->(rx${i})
+WITH ${keep}, r${i}, ra${i}, rx${i}
+WHERE ra${i}.idx = 0 AND rx${i}.type = 'RegExpLiteral' AND ${patterned(`rx${i}`, patterns, "g")}
+MATCH (r${i})-[rb${i}:SON {key: 'arguments'}]->(rl${i})
+WITH ${keep}, r${i}, rb${i}, rl${i}
+WHERE rb${i}.idx = 1 AND rl${i}.type = 'StringLiteral' AND rl${i}.value = '${by}'
+MATCH (r${i})-[:SON {key: 'callee'}]->(rm${i})-[:SON {key: 'property'}]->(rp${i})
+WITH ${keep}, rm${i}, rp${i}
+WHERE rp${i}.name = 'replace'
+MATCH (rm${i})-[:SON {key: 'object'}]->(r${i + 1})`).join("\n")}
+WITH ${keep}, r3
+MATCH (r3)-[:REFERS_TO]->(vd)
+WITH ${keep}, vd`;
+const jsonRow = onlyThatValue(row("z", "'json'", "'only text that the json2 validator accepts'", `'${REASON.json}'`));
+/**
+ * eval("(" + x + ")") that runs only when x passed the json2.js validator, the fallback for a missing JSON.parse: tested in
+ * the guard itself, or in a function whose only statement returns the test of its first parameter.
+ */
+export const validJson: PGCypher[] = [
+    { query: `${accepted}\nMATCH (t0) WHERE t0.id = z.id\nWITH k, g, br, z, t0\n${jsonTest("k, g, br, z")}\nWITH k, g, br, z, vd.id AS did, '' AS via\n${jsonRow}` },
+    {
+        query: `${accepted}
+MATCH (z)-[zc:CALLS]->(fn)
+WITH k, g, br, z, zc, fn
+WHERE zc.candidates = 1
+MATCH (z)-[za:SON {key: 'arguments'}]->(v)
+WITH k, g, br, z, fn, za, v
+WHERE za.idx = 0
+MATCH (v)-[:REFERS_TO]->(ad)
+WITH k, g, br, z, fn, ad
+MATCH (fn)-[fp:SON {key: 'params'}]->(pd)
+WITH k, g, br, z, fn, ad, fp, pd
+WHERE fp.idx = 0
+MATCH (fn)-[:SON {key: 'body'}]->(blk)
+WITH k, g, br, z, ad, pd, blk
+MATCH (blk)-[:SON {key: 'body'}]->(rs)
+WITH k, g, br, z, ad, pd, count(rs) AS stmts, max(rs.id) AS rid
+WHERE stmts = 1
+MATCH (rs) WHERE rs.id = rid
+WITH k, g, br, z, ad, pd, rs
+MATCH (rs)-[:SON {key: 'argument'}]->(t0)
+WITH k, g, br, z, ad, pd, t0
+${jsonTest("k, g, br, z, ad, pd")}
+WHERE vd.id = pd.id
+WITH k, g, br, z, ad.id AS did, '' AS via
+${jsonRow}`,
+    },
+];
+
+/**
+ * location.hash behind a test that the value starts with "<" (/^\s*<.../.test(x)): the HTML branch of a $()-like helper that
+ * takes HTML or a selector. The hash is "" or starts with "#", so the branch never runs for it. A | in the regex may only be
+ * inside a group (/^<|x/ also passes "#x"). The value reaches x through names and calls only.
+ */
+export const hashIsNoHtml: PGCypher = {
+    query: `${accepted}
+MATCH (s)-[:SON {key: 'property'}]->(sp) WHERE s.id = $source AND s.type = 'MemberExpression' AND sp.name = 'hash'
+WITH z
+MATCH (z)-[:SON {key: 'callee'}]->(m)-[:SON {key: 'property'}]->(mp)
+WITH z, m, mp
+WHERE z.type = 'CallExpression' AND mp.name = 'test'
+MATCH (m)-[:SON {key: 'object'}]->(re)
+WITH z, re
+OPTIONAL MATCH (re)-[:REFERS_TO]->(rd)
+WITH z, re, rd
+OPTIONAL MATCH (rd)<-[:WRITES]-(rw)
+WITH z, re, rw
+OPTIONAL MATCH (rw)-[:SON {key: 'init'}]->(ri)
+WITH z, re, count(rw) AS writes, max(ri.id) AS rid
+WITH z, CASE WHEN re.type = 'RegExpLiteral' THEN re.id WHEN writes = 1 THEN rid END AS xid
+MATCH (x:RegExpLiteral) WHERE x.id = xid
+WITH z, x
+WHERE ${plain("x")} CONTAINS 'pattern:^' AND regexp_matches(${plain("x")}, 'pattern:.(s[*])?<([^|()]|[(][^()]*[)])*,flags:')
+MATCH (z)-[:SON {key: 'arguments'}]->(v)
+WITH z, v
+WHERE v.type = 'Identifier'
+MATCH (v)-[:REFERS_TO]->(d)
+WITH z, d
+OPTIONAL MATCH (d)<-[:WRITES]-(dw)
+WITH z, d, count(dw) AS changed
+WHERE changed = 0 AND list_position($path, d.id) > 0
+MATCH (n) WHERE n.id IN $path AND n.id <> $source AND list_position($path, n.id) <= list_position($path, d.id)
+WITH z, count(CASE WHEN n.type = 'Identifier' THEN NULL ELSE 1 END) AS other
+WHERE other = 0
+${row("z", "'hash'", "'location.hash never starts with <'", `'${REASON.hashNoHtml}'`)}`,
+};
 
 const make = (b: boolean): PGCypher[] => [branch, sinkTernary, logical, earlyExit, switchCase, jsonParse, concat, indexOf, stringMethod, regexTest, regexMatch, equality, typeOf, length, truthy, messageAuth, numeric(b), htmlEscape(b), urlEncode, regexEscape(b), fixedCapture(b), allowlistReset(b), detachedDocument(b)];
 /** Guards first (checks read their tests from $found), then the checks, then the sanitizers on $path. Sanitizers that fully restrict the value are barriers (lib/barriers.pgq). */

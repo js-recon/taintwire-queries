@@ -1,0 +1,9 @@
+[
+    "allowlist: only a value the code fixes [barrier]",
+    "check: equals \"1\"",
+    "check: equals \"2\"",
+    "check: is truthy",
+    "gate: must be true",
+    "sanitizer: url-encoded: encodeURIComponent",
+    "ternary: must be true"
+]

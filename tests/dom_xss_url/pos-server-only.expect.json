@@ -1,0 +1,4 @@
+[
+    "gate: must be true",
+    "gate: server side only: window is undefined [barrier]"
+]
