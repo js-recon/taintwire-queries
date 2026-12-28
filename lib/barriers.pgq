@@ -18,6 +18,8 @@
 //   allowlisted, with any other check    x.includes("a") || (x = "d") keeps "<a ...>"
 //   router.push("/" + v)                 also in the Next pages router: it collapses // and \, but "/\t/host" passes its
 //                                        check and leaves the site. A vue-router base in the bundle is only a default
+//   location.pathname + v                a page opened as https://site//host/x has a pathname that starts with //, so the URL leaves
+//                                        the site if the server answers that path. Such a row has a note (NOTE.ownPath) instead
 //   path / origin on a request           "../" after a fixed path reaches another endpoint
 //   path / origin / query on a resource  a fixed host still serves the script, container or callback the value picks, also
 //                                        when the value is percent-encoded (loader.js?id=<any id>)
@@ -109,6 +111,14 @@ const REGEX_META = ["2e", "2a", "2b", "3f", "5e", "24", "7b", "7d", "28", "29", 
 /** A raw /[...]/g class (the Cypher expression `raw`) that holds every regex metacharacter, and isn't negated. */
 export const fullRegexClass = (raw: string) =>
     `(NOT ${raw} STARTS WITH '/[^' AND ${REGEX_META.map((h) => `regexp_matches(regexp_extract(${raw}, '^/\\x5b(.*)\\x5d/[a-z]*$', 1), '\\x5c\\x${h}|[^\\x5c]\\x${h}|^\\x${h}')`).join(" AND ")})`;
+
+/**
+ * Why a finding might be a false positive, without a proof: the `note` column of a row. js-recon still reports the finding, with
+ * the note. Like the reasons, no "'" in these: they go into Cypher strings.
+ */
+export const NOTE = {
+    ownPath: "the URL starts with the path of the page itself, so it normally stays on this site. It leaves only when the page is opened under a path that starts with //, and the server has to answer that path",
+} as const;
 
 export const REASON = {
     number: "the value becomes a number",

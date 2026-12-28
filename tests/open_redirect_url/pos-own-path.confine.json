@@ -1,0 +1,5 @@
+[
+    "query: after \"/…\", in location.search [note]",
+    "query: after \"/…?\" [barrier]",
+    "query: after \"/…?\" [note]"
+]

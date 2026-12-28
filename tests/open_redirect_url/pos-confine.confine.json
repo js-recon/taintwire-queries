@@ -1,5 +1,5 @@
 [
-    "fragment: after \"/…#\" [barrier]",
+    "fragment: after \"/…#\" [note]",
     "origin: after \"https://…/…\", in location.search [barrier]",
     "path: after \"/\", URI-component encoded [barrier]",
     "path: after \"/\", as a number [barrier]",
