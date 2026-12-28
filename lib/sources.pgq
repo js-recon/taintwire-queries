@@ -80,18 +80,29 @@ export const urlRead: PGSelector = { cypher: [pageUrl(["hash", "search", "href"]
  * them out), except their regex parts and the query or fragment of a URL object made from them. */
 export const urlReadNoHref: PGSelector = { cypher: [pageUrl(["hash", "search"]).cypher, locationRegex, locationMatch, pageUrlObjectParts, ...routerQuery] };
 
-/** window.name, which survives cross-origin navigation, also read as the bare global `name` (no declaration in scope). */
-export const windowName: PGSelector = {
+const windowNameReads = (where = ""): PGSelector => ({
     cypher: [
         { query: `MATCH (n:MemberExpression)${pga.property}(p:Identifier), (n)${pga.object}(o:Identifier)
 WHERE o.name = 'window' AND p.name = 'name'
 ${pga.ret("p.name")}` },
         { query: `MATCH (n:Identifier) WHERE n.name = 'name' AND ${pga.isGlobal("n")}
   AND NOT EXISTS { MATCH (zp)-[zs:SON]->(n) WHERE zs.key IN ['property', 'key', 'id', 'params', 'param', 'label', 'local', 'imported', 'exported', 'meta']
-    OR (zs.key = 'left' AND zp.type = 'AssignmentExpression') }
+    OR (zs.key = 'left' AND zp.type = 'AssignmentExpression') }${where}
 ${pga.ret("'name'")}` },
     ],
-};
+});
+/** window.name, which survives cross-origin navigation, also read as the bare global `name` (no declaration in scope). */
+export const windowName = windowNameReads();
+/**
+ * windowName without the `name` that a pattern binds from another object: const { name } = this in a class method, or
+ * ({ name }) => ... . A pattern that takes it from window, self, or a `this` outside a class still counts.
+ * shortcut: only unsafe_dynamic_method_call uses it; use it for windowName itself when the other rules are replayed.
+ */
+export const windowNameOnly = windowNameReads(`
+  AND (NOT EXISTS { MATCH (zo)-[:SON {key: 'properties'}]->(zop)-[:SON {key: 'value'}]->(n) WHERE zo.type = 'ObjectPattern' }
+    OR EXISTS { MATCH (zv)-[zk:SON]->(zi), (zv)-[:SON]->(zo)-[:SON {key: 'properties'}]->(zop)-[:SON {key: 'value'}]->(n)
+      WHERE zo.type = 'ObjectPattern' AND zk.key IN ['init', 'right'] AND (${pga.named("zi", ["window", "self", "globalThis", "top", "parent"], "ziq")}
+        OR (zi.type = 'ThisExpression' AND NOT EXISTS { MATCH (zc) WHERE zc.type = 'ClassBody' AND zc.file = zi.file AND zc.startOffset < zi.startOffset AND zc.endOffset > zi.endOffset })) })`);
 
 // jQuery .text() reads a DOM selection. For a mutable binding, every use
 // must be a member receiver to rule out replacing the selection. The factory is the global $ / jQuery, or a parameter

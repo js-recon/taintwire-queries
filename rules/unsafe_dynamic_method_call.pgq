@@ -1,5 +1,5 @@
 import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
-import { urlRead, windowName } from "../lib/sources.pgq";
+import { urlRead, windowNameOnly } from "../lib/sources.pgq";
 import { messageData } from "../lib/postmessage.pgq";
 import { pga } from "../lib/pga.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
@@ -15,21 +15,56 @@ const constantKey = (n: string) => `(EXISTS { MATCH (${n})-[zx:SON {key: 'expres
 
 /**
  * The receiver is a pending-callback table: a `var t = {}` inside a function (a top-level var is a window property
- * any script can fill), never reassigned, only used as t[k] (no t.name, never passed or returned), and written only
- * as t[id] = v with id a variable whose initializer calls Math.random (a random id, or a counter that starts at a
- * random number). A reply handler (t[msg.callId](...)) can then only reach a callback this code stored under an id
- * the sender can't guess, or an inherited Object.prototype method, which runs nothing an attacker picks.
+ * any script can fill), never reassigned, only used as t[k] or t.hasOwnProperty(k) (no other t.name, never passed or
+ * returned), and written only as t[id] = v with id a variable that is only set to a value that calls Math.random (a
+ * random id, or a counter that starts at a random number), or as t[k] = null, which clears an entry. A reply handler
+ * (t[msg.callId](...)) can then only reach a callback this code stored under an id the sender can't guess, or an
+ * inherited Object.prototype method, which runs nothing an attacker picks.
  * shortcut: a counter that starts at a fixed number is not accepted; add it if a table keyed that way shows up.
  */
 const ownTable: PGCypher = {
-    query: `MATCH (m:MemberExpression)-[:SON {key: 'property'}]->(k), (m)-[:SON {key: 'object'}]->(o:Identifier)-[:REFERS_TO]->(d:Identifier)<-[:SON {key: 'id'}]-(v)-[:SON {key: 'init'}]->(i)
-WHERE k.id = $sink AND v.type = 'VariableDeclarator' AND i.type = 'ObjectExpression' AND NOT EXISTS { MATCH (i)-[:SON {key: 'properties'}]->() }
+    query: `MATCH (k) WHERE k.id = $sink
+MATCH (m:MemberExpression)-[:SON {key: 'property'}]->(k)
+WITH m
+MATCH (m)-[:SON {key: 'object'}]->(o:Identifier)
+WITH o
+MATCH (o)-[:REFERS_TO]->(d:Identifier)
+WITH o, d
+MATCH (d)<-[:SON {key: 'id'}]-(v:VariableDeclarator)
+WITH o, d, v
+MATCH (v)-[:SON {key: 'init'}]->(i:ObjectExpression)
+WITH o, d, v, i
+WHERE NOT EXISTS { MATCH (i)-[:SON {key: 'properties'}]->() }
   AND EXISTS { MATCH (zf) WHERE zf.type IN ${pga.functions} AND zf.file = v.file AND zf.startOffset < v.startOffset AND zf.endOffset > v.endOffset }
   AND NOT EXISTS { MATCH (zw)-[:WRITES]->(d) WHERE zw.id <> v.id }
-  AND NOT EXISTS { MATCH (zr:Identifier)-[:REFERS_TO]->(d) WHERE NOT EXISTS { MATCH (zr)<-[:SON {key: 'object'}]-(zm:MemberExpression) WHERE zm.props CONTAINS '"computed":true' } }
-  AND NOT EXISTS { MATCH (zr:Identifier)-[:REFERS_TO]->(d), (zr)<-[:SON {key: 'object'}]-(zm:MemberExpression)<-[:SON {key: 'left'}]-(za), (zm)-[:SON {key: 'property'}]->(zk)
-    WHERE za.type = 'AssignmentExpression' AND NOT EXISTS { MATCH (zk)-[:REFERS_TO]->(zkd:Identifier)<-[:SON {key: 'id'}]-(zkv)-[:SON {key: 'init'}]->(zki), (zc:CallExpression)-[:SON {key: 'callee'}]->(zcm:MemberExpression)-[:SON {key: 'property'}]->(zcp:Identifier)
-      WHERE zkv.type = 'VariableDeclarator' AND zcp.name = 'random' AND zc.file = zki.file AND zc.startOffset >= zki.startOffset AND zc.endOffset <= zki.endOffset } }
+// every use u of the table: t[..] or t.hasOwnProperty(..)
+MATCH (u:Identifier)-[:REFERS_TO]->(d)
+WITH o, u
+MATCH (u)<-[us:SON]-(um)
+WITH o, us, um
+OPTIONAL MATCH (um)-[:SON {key: 'property'}]->(uk)
+WITH o, us, um, uk
+OPTIONAL MATCH (um)<-[ur:SON]-(up)
+WITH o, uk, up, us.key = 'object' AND um.type = 'MemberExpression' AND um.props CONTAINS '"computed":true' AS indexed,
+  coalesce(us.key = 'object' AND uk.name = 'hasOwnProperty' AND ur.key = 'callee', false) AS tested, coalesce(up.type = 'AssignmentExpression' AND ur.key = 'left', false) AS written
+OPTIONAL MATCH (up)-[:SON {key: 'right'}]->(uv)
+WITH o, uk, indexed, tested, written AND uv.type <> 'NullLiteral' AS stored
+// a stored entry's key: each write of the variable holds a random value, or counts on from one
+OPTIONAL MATCH (uk)-[:REFERS_TO]->(kd:Identifier)
+WITH o, uk, indexed, tested, stored, kd
+OPTIONAL MATCH (kd)<-[:WRITES]-(kw)
+WITH o, uk, indexed, tested, stored, kw
+OPTIONAL MATCH (kr:Identifier) WHERE kr.name = 'random' AND kr.file = kw.file AND kr.startOffset > kw.startOffset AND kr.endOffset < kw.endOffset
+WITH o, uk, indexed, tested, stored, kw, kr
+OPTIONAL MATCH (kr)<-[:SON {key: 'property'}]-(kq:MemberExpression)
+WITH o, uk, indexed, tested, stored, kw, kq
+OPTIONAL MATCH (kq)<-[:SON {key: 'callee'}]-(kc:CallExpression)
+WITH o, uk, indexed, tested, stored, kc, CASE WHEN kw.type <> 'UpdateExpression' AND coalesce(kw.operator, '') <> '+=' THEN kw.id END AS put
+WITH o, uk, indexed, tested, stored, count(DISTINCT put) AS puts, count(DISTINCT CASE WHEN kc.id IS NOT NULL THEN put END) AS randoms
+// UNWIND keeps the binder from putting these counts inside the next one (nested aggregation)
+UNWIND [NOT (indexed OR tested) OR (stored AND (puts = 0 OR randoms < puts))] AS wrong
+WITH o, count(CASE WHEN wrong THEN 1 END) AS bad
+WHERE bad = 0
 RETURN o.id AS id, 'table' AS kind, 'callbacks stored under random ids' AS text, '${REASON.ownTable}' AS barrier, ${pga.loc("o")}`,
 };
 
@@ -51,7 +86,7 @@ RETURN k.id AS id, 'vendor' AS kind, 'in the reCAPTCHA client (its checkbox widg
 export const sink: PGSelector = {
     interceptors: [...interceptors, ownTable, recaptchaVm],
     exclusions,
-    from: [urlRead, windowName, messageData],
+    from: [urlRead, windowNameOnly, messageData],
     mode: "deep",
     maxHops: 8,
     cypher: [
