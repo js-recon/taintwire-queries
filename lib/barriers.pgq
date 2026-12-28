@@ -22,6 +22,9 @@
 //   path / origin / query on a resource  a fixed host still serves the script, container or callback the value picks, also
 //                                        when the value is percent-encoded (loader.js?id=<any id>)
 //   host                                 the page's own host, but a host can hold quotes (new URL keeps a " and a ' in it)
+//   parsed JSON whose fields are     the comparison picks the branch: {"nonce":null} passes a nonce check when none is
+//   only compared, or seem unused    stored, a flag decides who is logged in. An object seems unused when a helper reads
+//                                    it from `arguments`. Only a parse that is itself the whole test, or dropped, is one
 // A row that has a barrier wins over the same row without one (taintwire keeps the barrier when it deduplicates),
 // so a query may return a cheap generic row and a stricter barrier row for the same node.
 import { pga } from "./pga.pgq";
