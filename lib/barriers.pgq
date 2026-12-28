@@ -20,6 +20,8 @@
 //                                        check and leaves the site. A vue-router base in the bundle is only a default
 //   location.pathname + v                a page opened as https://site//host/x has a pathname that starts with //, so the URL leaves
 //                                        the site if the server answers that path. Such a row has a note (NOTE.ownPath) instead
+//   "/" + unknown + ... + v              a finding shows one source. The unknown value can come from the same URL (/<locale>/x?code=<v>)
+//                                        and start with "/", so it is no fixed start. Such a row has a note (NOTE.unknownStart)
 //   path / origin on a request           "../" after a fixed path reaches another endpoint
 //   path / origin / query on a resource  a fixed host still serves the script, container or callback the value picks, also
 //                                        when the value is percent-encoded (loader.js?id=<any id>)
@@ -118,6 +120,7 @@ export const fullRegexClass = (raw: string) =>
  */
 export const NOTE = {
     ownPath: "the URL starts with the path of the page itself, so it normally stays on this site. It leaves only when the page is opened under a path that starts with //, and the server has to answer that path",
+    unknownStart: "the URL starts with / and a value that is not known here, so it normally stays on this site. It leaves only when that value can start with /, a backslash, a tab or a newline",
 } as const;
 
 export const REASON = {

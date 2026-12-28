@@ -25,7 +25,7 @@
 // The string kinds are read at the last +, template or .concat() on $path (the one nearest the sink): a later
 // concat decides where the value lands, so an earlier one doesn't count. The chain is cut into its leaf parts,
 // ordered by offset, and turned into a "shape": fixed strings as they are, an untainted dynamic part as "§" (a few
-// known ones as what they always look like: router.pathname is "/§", any other x.pathname "/¶", location.origin "§://§", x.protocol "§:"), and the
+// known ones as what they always look like: router.pathname is "/¤", any other x.pathname "/¶", location.origin "§://§", x.protocol "§:"), and the
 // first tainted part as a marker: "⊕" for encodeURIComponent(...) (no "/", "\", ":", "<", "?" or "#" can come out),
 // "⓪" for parseInt/parseFloat/Number(...), "?⊕" for a qs-style stringify(o, {addQueryPrefix: true}), "◆" for anything else. Each kind is then a regex on the shape up to the
 // marker (a raw location.search / location.hash part is "?◇" / "#◇": it is always "" or starts with that
@@ -56,7 +56,7 @@ const ownObject = (o: string) => `(coalesce(${o}.type, '') <> 'Identifier' OR co
 // Shape markers and the fixed-character classes the regexes use. \x5c is "\" (a literal backslash doesn't survive
 // Ladybug's string and regex escaping).
 const MARK = "◆⊕⓪◇";
-const NOT_FIXED = "§¶◆"; // the character there is not known
+const NOT_FIXED = "§¶¤◆"; // the character there is not known
 // JavaScript's \s, which jQuery's quick-expression regex skips before "<": RE2's \s is ASCII only.
 const JS_SPACE = " \\x09\\x0a\\x0b\\x0c\\x0d\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
 
@@ -164,7 +164,7 @@ WITH c.id AS cid, c.file AS file, c.line AS line, c.col AS col, lpad(cast(p.star
     WHEN zt IS NOT NULL THEN '◆'
     WHEN ${oneOf("p.type", ["StringLiteral", "TemplateElement", "NumericLiteral"])} THEN cast(p.value, 'STRING')
     WHEN p.type = 'Identifier' AND pdi.type = 'StringLiteral' THEN cast(pdi.value, 'STRING')
-    WHEN p.type = 'MemberExpression' AND pq.name = 'pathname' THEN CASE WHEN coalesce(po.name, '') = 'router' OR coalesce(pol.name, '') = 'router' THEN '/§' ELSE '/¶' END
+    WHEN p.type = 'MemberExpression' AND pq.name = 'pathname' THEN CASE WHEN coalesce(po.name, '') = 'router' OR coalesce(pol.name, '') = 'router' THEN '/¤' ELSE '/¶' END
     WHEN p.type = 'MemberExpression' AND pq.name = 'origin' AND ${ownObject("po")} THEN '§://§'
     WHEN p.type = 'MemberExpression' AND pq.name = 'protocol' THEN '§:'
     ELSE '§' END AS piece
@@ -174,7 +174,7 @@ WITH cid, file, line, col, regexp_extract(whole, '^[^${MARK}]*[${MARK}]', 0) AS 
 WHERE pre <> ''
 WITH cid, file, line, col, pre, substring(pre, size(pre), 1) AS mark
 // ◇ is location.search / location.hash: its "?" / "#" is shown as the name, not as a fixed string
-WITH cid, file, line, col, pre, mark, replace(replace(substring(pre, 1, size(pre) - CASE mark WHEN '◇' THEN 2 ELSE 1 END), '§', '…'), '¶', '…') AS fixed,
+WITH cid, file, line, col, pre, mark, regexp_replace(substring(pre, 1, size(pre) - CASE mark WHEN '◇' THEN 2 ELSE 1 END), '[§¶¤]', '…', 'g') AS fixed,
   CASE mark WHEN '◇' THEN CASE substring(pre, size(pre) - 1, 1) WHEN '?' THEN ', in location.search' ELSE ', in location.hash' END ELSE '' END AS within`;
 
 const text = `CASE WHEN fixed = '' THEN 'at the start' ELSE 'after "' + fixed + '"' END + within + CASE mark WHEN '⊕' THEN ', URI-component encoded' WHEN '⓪' THEN ', as a number' ELSE '' END`;
@@ -253,7 +253,8 @@ WITH ${keep}, CASE WHEN writes = 0 AND good = 1 AND other = 0 THEN 1 ELSE 0 END 
  * path / query / fragment / origin at the last string join on the path. `kinds` are a barrier for the rule, except
  * that on a resource URL (src, data) only the fragment is: a fixed host still serves what the path or query picks.
  * A setAttribute whose name the caller fixes to a link attribute is no resource (callerNavigates).
- * A URL that starts with the page's own path (`own`) has no barrier, only a note: a pathname can start with //.
+ * A URL that starts with the page's own path, or with "/" and an unknown value, has no barrier, only a note (`start`): a
+ * pathname can start with //, and a locale or slug can come from the same URL, which this flow doesn't show.
  */
 const urlPosition = (kinds: Kind[]): PGCypher => {
     const onResource = kinds.filter((k) => RESOURCE.includes(k));
@@ -263,9 +264,9 @@ const urlPosition = (kinds: Kind[]): PGCypher => {
     return {
         query: `${shape(urlSink)}
 UNWIND ${pga.list(URL_KINDS.map(([k]) => k))} AS kind
-WITH cid, file, line, col, pre, mark, fixed, within, kind, CASE WHEN pre STARTS WITH '/¶' THEN 1 ELSE 0 END AS own
+WITH cid, file, line, col, pre, mark, fixed, within, kind, CASE WHEN pre STARTS WITH '/¶' THEN '${NOTE.ownPath}' WHEN pre STARTS WITH '/§' THEN '${NOTE.unknownStart}' END AS start
 WHERE ${URL_KINDS.map(([k, re]) => `(kind = '${k}' AND regexp_full_match(pre, '${re}'))`).join("\n   OR ")}
-${setter ? `${callerNavigates("cid, file, line, col, mark, fixed, within, kind, own")}\n` : ""}RETURN cid AS id, kind, ${text} AS text${barrier(why === "NULL" ? why : `CASE WHEN own = 0 THEN ${why} END`)}, CASE WHEN own = 1 THEN '${NOTE.ownPath}' END AS note, file, line, col`,
+${setter ? `${callerNavigates("cid, file, line, col, mark, fixed, within, kind, start")}\n` : ""}RETURN cid AS id, kind, ${text} AS text${barrier(why === "NULL" ? why : `CASE WHEN start IS NULL THEN ${why} END`)}, start AS note, file, line, col`,
     };
 };
 
