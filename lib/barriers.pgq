@@ -16,6 +16,8 @@
 //   html escaper (escapeHtml, ...)       an escaped value in a URL attribute can still be javascript:
 //   number formatter (formatMoney, ...)  the tainted part may be its format or symbol argument
 //   allowlisted, with any other check    x.includes("a") || (x = "d") keeps "<a ...>"
+//   router.push("/" + v)                 also in the Next pages router: it collapses // and \, but "/\t/host" passes its
+//                                        check and leaves the site. A vue-router base in the bundle is only a default
 //   path / origin on a request           "../" after a fixed path reaches another endpoint
 //   path / origin / query on a resource  a fixed host still serves the script, container or callback the value picks, also
 //                                        when the value is percent-encoded (loader.js?id=<any id>)
