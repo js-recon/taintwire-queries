@@ -5,5 +5,6 @@
     "check: is truthy",
     "gate: must be true",
     "sanitizer: url-encoded: encodeURIComponent",
-    "ternary: must be true"
+    "ternary: must be true",
+    "key: never read in this code [note]"
 ]

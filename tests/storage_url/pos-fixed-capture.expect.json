@@ -2,5 +2,6 @@
     "check: is truthy",
     "if: must be true",
     "key: a tracking, debug, log-level or version key [barrier]",
-    "sanitizer: fixed alternatives: /debugMode=(true|false)/ [barrier]"
+    "sanitizer: fixed alternatives: /debugMode=(true|false)/ [barrier]",
+    "key: never read in this code [note]"
 ]

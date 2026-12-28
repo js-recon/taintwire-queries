@@ -31,6 +31,10 @@
 //                                    it from `arguments`. Only a parse that is itself the whole test, or dropped, is one
 //   postMessage of a fixed text      to a target the page takes from its referrer, it can be a question: when the answer is
 //                                    trusted because it comes from that same origin, any embedding page can answer
+//   a cookie attribute from the      the helper that cuts the domain can take text from the fragment: https://site/#!.x;max-age=0;a=b.com
+//   page URL (domain=<own host>)     gives "x;max-age=0;a=b.com" in one of them. Such a row has a note (NOTE.cookieAttribute) instead
+//   a storage key named ref, partner a referral id that is stored raw can hold any text, such as the JSON that other code reads a token from
+//   a storage key nothing reads      the reader can be a script loaded later. Such a row has a note (NOTE.unreadKey) instead
 //   a compare with a message key     the key can be a counter or a few random digits, and nothing in the code says who knows it
 // A row that has a barrier wins over the same row without one (taintwire keeps the barrier when it deduplicates),
 // so a query may return a cheap generic row and a stricter barrier row for the same node.
@@ -121,6 +125,8 @@ export const fullRegexClass = (raw: string) =>
 export const NOTE = {
     ownPath: "the URL starts with the path of the page itself, so it normally stays on this site. It leaves only when the page is opened under a path that starts with //, and the server has to answer that path",
     unknownStart: "the URL starts with / and a value that is not known here, so it normally stays on this site. It leaves only when that value can start with /, a backslash, a tab or a newline",
+    cookieAttribute: "the value lands after a ; in the cookie, so it reaches an attribute such as domain, not the name or the value of the cookie. It can only do harm when the code that cuts it from the page URL lets a ; through, which adds attributes",
+    unreadKey: "the code only writes or removes this key and never names it to read it. It matters only when another script, one that is missing here, or code that builds the key name reads the value",
 } as const;
 
 export const REASON = {

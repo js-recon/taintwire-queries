@@ -4,7 +4,7 @@ import { storageSinks } from "../lib/sinks.pgq";
 import { fixedValue, interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { confinements } from "../lib/confinements.pgq";
-import { NONE, REASON } from "../lib/barriers.pgq";
+import { NONE, NOTE, REASON } from "../lib/barriers.pgq";
 import { pga } from "../lib/pga.pgq";
 
 // A key that names a tracking, attribution, debug, log-level or version setting, not a credential or markup: the word
@@ -27,9 +27,66 @@ const settingKey: PGCypher = {
 RETURN zk.id AS id, 'key' AS kind, 'a tracking, debug, log-level or version key' AS text, '${REASON.settingKey}' AS barrier, ${pga.loc("zk")}`,
 };
 
+/** setItem("k", v) with a fixed key that the code names nowhere else but in setItem("k") and removeItem("k"). Not for cookies, which the server reads. */
+const unreadKey: PGCypher = {
+    query: `MATCH (zk) WHERE zk.id = $sink
+MATCH (zk)<-[za:SON {key: 'arguments'}]-(zc:CallExpression)
+WITH zk, zc, za.idx AS at
+WHERE at = 1
+MATCH (zc)${pga.callee}(zm:MemberExpression)
+WITH zk, zc, zm
+MATCH (zm)${pga.property}(zp:Identifier)
+WITH zk, zc, zp.name AS method
+WHERE method = 'setItem'
+MATCH (zc)${pga.arguments("zb")}(zn:StringLiteral)
+WITH zk, zb.idx AS at, zn.value AS name
+WHERE at = 0
+// every node that holds the key's name: "k", \`k\`, and k in localStorage.k
+MATCH (z) WHERE (z.type IN ['StringLiteral', 'TemplateElement'] AND z.value = name) OR (z.type = 'Identifier' AND z.name = name)
+WITH zk, z
+OPTIONAL MATCH (z)<-[ze:SON]-(zu)
+WITH zk, z, zu, ze.key AS role, ze.idx AS at
+OPTIONAL MATCH (zu)${pga.object}(zo)
+WITH zk, z, zu, role, at, zo
+OPTIONAL MATCH (zo)${pga.property}(zq)
+WITH zk, z, zu, role, at, coalesce(zq.name, zo.name) AS holder
+OPTIONAL MATCH (zu)${pga.callee}(zf)
+WITH zk, z, role, at, holder, zf
+OPTIONAL MATCH (zf)${pga.property}(zg)
+WITH zk, sum(CASE WHEN z.type = 'Identifier' THEN (CASE WHEN role = 'property' AND (holder = 'localStorage' OR holder = 'sessionStorage') THEN 1 ELSE 0 END)
+    WHEN role = 'arguments' AND at = 0 AND (zg.name = 'setItem' OR zg.name = 'removeItem') THEN 0 ELSE 1 END) AS other
+WHERE other = 0
+RETURN zk.id AS id, 'key' AS kind, 'never read in this code' AS text, '${NOTE.unreadKey}' AS note, ${pga.loc("zk")}`,
+};
+
+/**
+ * The value comes after a fixed string with a ";" in a string join on the way to document.cookie, so it lands in an attribute.
+ * shortcut: a join that is encoded as a whole later (encodeURIComponent("; " + v)) counts too, as the row is only a note.
+ */
+const cookieAttribute: PGCypher = {
+    query: `MATCH (c) WHERE c.id IN $path AND c.type IN ['BinaryExpression', 'TemplateLiteral', 'CallExpression']
+MATCH (x) WHERE x.id IN $path AND x.file = c.file AND x.startOffset >= c.startOffset AND x.endOffset <= c.endOffset AND x.id <> c.id
+WITH c, max(x.startOffset) AS first
+MATCH (l) WHERE l.type IN ['StringLiteral', 'TemplateElement'] AND l.value CONTAINS ';' AND l.file = c.file AND l.startOffset >= c.startOffset AND l.endOffset <= first
+WITH c, l
+MATCH (l)<-[:SON]-(lp)
+WITH c, lp
+OPTIONAL MATCH (lp)${pga.callee}(lc)
+WITH c, lp, coalesce(lc.id, lp.id) AS member
+OPTIONAL MATCH (m:MemberExpression) WHERE m.id = member
+WITH c, lp, m
+OPTIONAL MATCH (m)${pga.property}(mp)
+WITH c, lp, mp.name AS method
+WHERE lp.type IN ['BinaryExpression', 'TemplateLiteral'] OR method = 'concat'
+WITH count(*) AS n
+WHERE n > 0
+MATCH (k) WHERE k.id = $sink
+RETURN k.id AS id, 'cookie attribute' AS kind, 'after a ;' AS text, '${NOTE.cookieAttribute}' AS note, ${pga.loc("k")}`,
+};
+
 /** URL-derived value written to a cookie or web storage */
 export const sink: PGSelector = {
-    interceptors: [...interceptors, settingKey, ...fixedValue],
+    interceptors: [...interceptors, settingKey, unreadKey, ...fixedValue],
     exclusions,
     confinements: confinements(NONE),
     from: urlReadNoHref,
@@ -42,6 +99,7 @@ export const sink: PGSelector = {
 export const wholeUrlCookie: PGSelector = {
     interceptors: [...interceptors, settingKey],
     exclusions,
+    confinements: [cookieAttribute],
     from: wholeUrlRead,
     mode: "deep",
     maxHops: 8,
@@ -53,7 +111,7 @@ export default {
     name: `Storage manipulation: URL value written to a cookie or web storage`,
     severity: "low",
     message: `URL-derived value written to a cookie or web storage`,
-    description: `Taint flow from location.hash/search or document.URL/documentURI/referrer/baseURI into document.cookie or localStorage/sessionStorage.setItem. The whole page URL (location, location.href) counts only when it reaches document.cookie unencoded: its query can add cookie attributes with ';' and is often reflected later. Storing it in web storage (return-to after login) is common and benign. A key or cookie name that says tracking, attribution, affiliate, campaign, analytics, log level, debug or version is reported as suppressed.`,
+    description: `Taint flow from location.hash/search or document.URL/documentURI/referrer/baseURI into document.cookie or localStorage/sessionStorage.setItem. The whole page URL (location, location.href) counts only when it reaches document.cookie unencoded: its query can add cookie attributes with ';' and is often reflected later. Storing it in web storage (return-to after login) is common and benign. A key or cookie name that says tracking, attribution, affiliate, campaign, analytics, log level, debug or version is reported as suppressed. A note on a finding says that the value only reaches an attribute of the cookie, or that nothing in the code reads the key back.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink, wholeUrlCookie],
