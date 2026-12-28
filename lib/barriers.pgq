@@ -25,6 +25,9 @@
 //   parsed JSON whose fields are     the comparison picks the branch: {"nonce":null} passes a nonce check when none is
 //   only compared, or seem unused    stored, a flag decides who is logged in. An object seems unused when a helper reads
 //                                    it from `arguments`. Only a parse that is itself the whole test, or dropped, is one
+//   postMessage of a fixed text      to a target the page takes from its referrer, it can be a question: when the answer is
+//                                    trusted because it comes from that same origin, any embedding page can answer
+//   a compare with a message key     the key can be a counter or a few random digits, and nothing in the code says who knows it
 // A row that has a barrier wins over the same row without one (taintwire keeps the barrier when it deduplicates),
 // so a query may return a cheap generic row and a stricter barrier row for the same node.
 import { pga } from "./pga.pgq";
