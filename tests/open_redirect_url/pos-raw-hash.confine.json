@@ -1,0 +1,4 @@
+[
+    "fragment: location.hash as it is [barrier]",
+    "query: location.search as it is [barrier]"
+]

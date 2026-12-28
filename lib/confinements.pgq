@@ -179,6 +179,8 @@ WITH cid, file, line, col, pre, mark, replace(substring(pre, 1, size(pre) - CASE
 
 const text = `CASE WHEN fixed = '' THEN 'at the start' ELSE 'after "' + fixed + '"' END + within + CASE mark WHEN '⊕' THEN ', URI-component encoded' WHEN '⓪' THEN ', as a number' ELSE '' END`;
 
+/** A fixed "/x" start: "/[^/\\]..." below, for a text without marks. */
+const FIXED_PATH = "/[^/\\x5c\\x09\\x0a\\x0d].*";
 // Up to the marker. A path's second character must be fixed and not "/", "\", tab or newline (the URL parser
 // drops those, so "/\t/evil.example" is "//evil.example").
 const URL_KINDS: [string, string][] = [
@@ -265,6 +267,196 @@ WHERE ${URL_KINDS.map(([k, re]) => `(kind = '${k}' AND regexp_full_match(pre, '$
 ${setter ? `${callerNavigates("cid, file, line, col, mark, fixed, within, kind")}\n` : ""}RETURN cid AS id, kind, ${text} AS text${barrier(why)}, file, line, col`,
     };
 };
+
+/**
+ * The value is location.search or location.hash itself, whole and unchanged: "" or a string that starts with "?" / "#". Set as a
+ * URL it keeps this page's path, and appended (el.src += location.search) it goes into the query or fragment of whatever URL is there.
+ * The sinks: x.href / x.location / x.src = or +=, and x.push/replace/assign/open(v); no HTML or code sink among them. The query of
+ * a src is confined only for an <iframe>/<frame> that this code makes: el is, or everything this file writes to this.<el> is (null
+ * aside), document.createElement("iframe"). A framed page is a navigation of its own on its own origin: what its query picks is
+ * no more than a link to that page picks. A script's query is not (loader.js?id=<any id>).
+ */
+// With a label on every node: label-free, a step cost seconds on a 1 GB graph. A graph with no node of a label has no such sink.
+// A node that may be null has ONE label: from a null node with two, the next step throws unordered_map::at on some large graphs, and
+// that fails the whole rule (the fixtures' small graphs don't show it). The same holds for helperPath.
+const rawPart = (kinds: Kind[]): PGCypher => ({
+    query: `MATCH (s:MemberExpression)-[:SON {key: 'property'}]->(sp:Identifier) WHERE s.id = $source
+WITH s, sp.name AS part
+WHERE part = 'search' OR part = 'hash'
+MATCH (s)-[:SON {key: 'object'}]->(so:Identifier:MemberExpression)
+WITH part, so
+OPTIONAL MATCH (so)-[:SON {key: 'property'}]->(sl:Identifier)
+WITH part, coalesce(sl.name, so.name) AS holder
+WHERE holder = 'location'
+MATCH (z) WHERE z.id IN $path
+WITH part, sum(CASE WHEN z.id = $source OR ${oneOf("z.type", ["Identifier", "VariableDeclarator"])} OR (z.type = 'AssignmentExpression' AND z.operator = '=') THEN 0 ELSE 1 END) AS changed
+WHERE changed = 0
+// each name on the way is a variable written once, where it is declared: no other value reaches the sink through it. A parameter is
+// not, another call may pass another value, and the finding shows only the shortest path.
+OPTIONAL MATCH (n:Identifier)-[:REFERS_TO]->(d:Identifier) WHERE n.id IN $path
+WITH part, d
+OPTIONAL MATCH (d)<-[:WRITES]-(w)
+WITH part, d.id AS declId, count(DISTINCT w.id) AS writes, sum(CASE WHEN w.type = 'VariableDeclarator' THEN 1 ELSE 0 END) AS declared
+WITH part, sum(CASE WHEN declId IS NOT NULL AND (writes <> 1 OR declared = 0) THEN 1 ELSE 0 END) AS open
+WHERE open = 0
+MATCH (k:Identifier:MemberExpression) WHERE k.id = $sink
+WITH part, k
+OPTIONAL MATCH (a:AssignmentExpression)-[:SON {key: 'right'}]->(k)
+WITH part, k, a
+OPTIONAL MATCH (a)-[:SON {key: 'left'}]->(li:Identifier)
+WITH part, k, a, li
+OPTIONAL MATCH (a)-[:SON {key: 'left'}]->(l:MemberExpression)
+WITH part, k, li, l
+OPTIONAL MATCH (l)-[:SON {key: 'property'}]->(lp:Identifier)
+WITH part, k, l, coalesce(lp.name, li.name) AS target
+OPTIONAL MATCH (c:CallExpression)-[ca:SON {key: 'arguments'}]->(k)
+WITH part, k, l, target, c, ca.idx AS arg
+OPTIONAL MATCH (c)-[:SON {key: 'callee'}]->(cm:MemberExpression)
+WITH part, k, l, target, arg, cm
+OPTIONAL MATCH (cm)-[:SON {key: 'property'}]->(cp:Identifier)
+WITH part, k, l, target, CASE WHEN arg = 0 THEN cp.name END AS method
+WHERE ${oneOf("target", ["href", "location", "src"])} OR ${oneOf("method", ["push", "replace", "assign", "open"])}
+// the element of el.src: el itself, or every value written to a property of that name in the file
+OPTIONAL MATCH (l)-[:SON {key: 'object'}]->(ei:Identifier)
+WITH part, k, l, target, ei.id AS nameId
+OPTIONAL MATCH (l)-[:SON {key: 'object'}]->(em:MemberExpression)
+WITH part, k, target, nameId, em
+OPTIONAL MATCH (em)-[:SON {key: 'property'}]->(ep:Identifier)
+WITH part, k, target, nameId, ep.name AS field, ep.file AS file
+OPTIONAL MATCH (g:MemberExpression)-[:SON {key: 'property'}]->(gp:Identifier) WHERE gp.name = field AND gp.file = file
+WITH part, k, target, nameId, field, g
+OPTIONAL MATCH (ga:AssignmentExpression)-[:SON {key: 'left'}]->(g)
+WITH part, k, target, nameId, field, ga
+OPTIONAL MATCH (ga)-[:SON {key: 'right'}]->(gv)
+WITH DISTINCT part, k, target, CASE WHEN field IS NULL THEN nameId WHEN gv.type <> 'NullLiteral' THEN gv.id END AS elId
+// a name stands for each value written to it
+OPTIONAL MATCH (en:Identifier)-[:REFERS_TO]->(ed:Identifier) WHERE en.id = elId
+WITH part, k, target, elId, ed
+OPTIONAL MATCH (ed)<-[:WRITES]-(ew)
+WITH part, k, target, elId, ew
+OPTIONAL MATCH (ew)-[ek:SON]->(ev)
+WITH part, k.id AS sinkId, target, elId, ew.id AS writeId, max(CASE WHEN ek.key = 'right' OR ek.key = 'init' THEN ev.id END) AS written
+WITH part, sinkId, target, elId, CASE WHEN writeId IS NULL THEN elId ELSE written END AS madeId
+OPTIONAL MATCH (m:CallExpression)-[:SON {key: 'callee'}]->(mm:MemberExpression) WHERE m.id = madeId
+WITH part, sinkId, target, elId, m, mm
+OPTIONAL MATCH (mm)-[:SON {key: 'property'}]->(mp:Identifier)
+WITH part, sinkId, target, elId, m, mp
+OPTIONAL MATCH (m)-[:SON {key: 'arguments', idx: 0}]->(mt:StringLiteral)
+WITH part, sinkId, target, count(elId) AS els, sum(CASE WHEN mp.name = 'createElement' AND ${oneOf("lower(mt.value)", ["iframe", "frame"])} THEN 1 ELSE 0 END) AS frames
+WHERE part = 'hash' OR coalesce(target, '') <> 'src' OR (frames > 0 AND frames = els)
+MATCH (k:Identifier:MemberExpression) WHERE k.id = sinkId
+WITH k, part, CASE part WHEN 'search' THEN 'query' ELSE 'fragment' END AS kind
+RETURN k.id AS id, kind, 'location.' + part + ' as it is' AS text${barrier(kindBarrier("kind", kinds))}, ${pga.loc("k")}`,
+});
+
+const FUNCTIONS = "ArrowFunctionExpression:FunctionExpression";
+/** From the id of an expression to the ids `to` of the values it can be, one level down: the arms of a ternary, the last part of (a, b), else itself. */
+const arms = (id: string, to: string) => `OPTIONAL MATCH (ar:ConditionalExpression:SequenceExpression)-[ak:SON]->(ax) WHERE ar.id = ${id}
+WITH ${id}, collect(CASE WHEN (ar.type = 'ConditionalExpression' AND (ak.key = 'consequent' OR ak.key = 'alternate')) OR (ar.type = 'SequenceExpression' AND ax.endOffset = ar.endOffset) THEN ax.id END) AS kids
+UNWIND (CASE WHEN coalesce(size(kids), 0) = 0 THEN [${id}] ELSE kids END) AS ${to}
+WITH DISTINCT ${to}`;
+/** From a name `ref` or a member that a module export gives (one engine flow, from the exported name) to `iid`: the function or object literal its one binding holds. */
+const boundTo = (ref: string, keep: string) => `WITH ${keep}${ref}
+OPTIONAL MATCH (xe)-[:FLOWS_TO]->(${ref})
+WITH ${keep}${ref}.id AS refId, ${ref}.type AS refType, count(xe) AS exports, max(xe.id) AS exId
+WITH ${keep}CASE WHEN refType = 'Identifier' THEN refId WHEN exports = 1 THEN exId END AS nameId
+MATCH (xr:Identifier) WHERE xr.id = nameId
+OPTIONAL MATCH (xr)-[:REFERS_TO]->(xd:Identifier)
+WITH ${keep}coalesce(xd.id, xr.id) AS declId
+MATCH (xd:Identifier)<-[:WRITES]-(xw) WHERE xd.id = declId
+WITH ${keep}declId, count(xw) AS writes, max(xw.id) AS writeId
+WHERE writes = 1
+MATCH (xv:VariableDeclarator)-[:SON {key: 'init'}]->(xi) WHERE xv.id = writeId
+WITH ${keep}xi`;
+/**
+ * The sink is the call of a path helper of this code, router.push(routes.user(id)), and every
+ * return of the helper is a fixed string or starts with a fixed "/x", whatever the arguments are:
+ * routes.user = (id) => flag ? "/user?id=" + id : "/user/" + id. Needed where the call is not in the engine's call graph (a method
+ * of an exported object, a function in useCallback), so $path steps over the helper's body. `callee` goes from the call x to the
+ * function `fn`: a name or routes.user, where the name or the member (m.routes of a module m) is bound once, to the function or to
+ * the object literal that holds it.
+ * shortcut: a later routes.user = f on the object is not seen; upgrade if a helper table turns out to be patched. The result
+ * under a name, a nested table (routes.admin.edit) and a helper that calls another one (join(ROOT, id)) are not followed: the
+ * finding stays without the row. Nor is push(id ? routes.user(id) : v): the finding shows one path, and v may hold the value too.
+ */
+// With a label on every node: label-free, a step cost seconds on a 1 GB graph and the whole query ran out of memory. A graph that has no
+// node of a label has no such helper. After a step only ids are kept.
+const helperPath = (callee: string, kinds: Kind[]): PGCypher => ({
+    query: `MATCH (x:CallExpression) WHERE x.id = $sink
+WITH x
+${callee}
+WITH fn.id AS fid
+MATCH (g:${FUNCTIONS})-[:SON {key: 'body'}]->(gb) WHERE g.id = fid
+// its returns: the body of a => e, or the argument of every return that is not in a function inside it
+OPTIONAL MATCH (rs:ReturnStatement) WHERE gb.type = 'BlockStatement' AND ${within("rs", "gb")}
+WITH gb.id AS bodyId, gb.type AS bodyType, gb, rs
+OPTIONAL MATCH (inner:${FUNCTIONS}) WHERE ${within("inner", "gb")} AND ${within("rs", "inner")}
+WITH bodyId, bodyType, rs.id AS returnId, count(inner) AS nested
+WHERE nested = 0
+OPTIONAL MATCH (rs:ReturnStatement)-[:SON {key: 'argument'}]->(ra) WHERE rs.id = returnId
+WITH CASE WHEN bodyType = 'BlockStatement' THEN ra.id ELSE bodyId END AS val
+WHERE val IS NOT NULL
+${arms("val", "arm")}
+${arms("arm", "leaf")}
+MATCH (l) WHERE l.id = leaf
+OPTIONAL MATCH (l)-[:SON {key: 'quasis', idx: 0}]->(lq:TemplateElement)
+WITH l, lq
+// a + or .concat() chain starts where its first part starts
+OPTIONAL MATCH (t:StringLiteral:MemberExpression:BinaryExpression) WHERE ${within("t", "l")} AND t.startOffset = l.startOffset
+WITH l, lq, t
+OPTIONAL MATCH (tm:MemberExpression)-[:SON {key: 'property'}]->(tp:Identifier) WHERE tm.id = t.id
+WITH l.id AS leafId, l.type AS ltype, max(coalesce(lq.value, '')) AS quasi, max(CASE WHEN t.type = 'StringLiteral' THEN t.value ELSE '' END) AS lead0,
+  sum(CASE WHEN (t.type = 'MemberExpression' AND coalesce(tp.name, '') <> 'concat') OR (t.type = 'BinaryExpression' AND t.operator <> '+') THEN 1 ELSE 0 END) AS odd
+// UNWIND: an aggregate's result used in the next aggregate is inlined by the binder (nested aggregation)
+UNWIND [quasi] AS head
+UNWIND [lead0] AS lead
+UNWIND [odd] AS mixed
+WITH CASE WHEN ltype = 'StringLiteral' OR ltype = 'NullLiteral' THEN 'fixed'
+  WHEN ltype = 'TemplateLiteral' AND regexp_full_match(head, '${FIXED_PATH}') THEN head
+  WHEN ${oneOf("ltype", ["BinaryExpression", "CallExpression"])} AND mixed = 0 AND regexp_full_match(lead, '${FIXED_PATH}') THEN lead END AS start
+WITH count(*) AS returns, count(start) AS good, min(start) AS start
+WHERE returns > 0 AND good = returns AND start <> 'fixed'
+MATCH (k) WHERE k.id = $sink
+RETURN k.id AS id, 'path' AS kind, 'a helper that returns a fixed path, "' + start + '"' AS text, CASE WHEN ${resourceSink} THEN ${kindBarrier("'path'", kinds.filter((k) => RESOURCE.includes(k)))} ELSE ${kindBarrier("'path'", kinds)} END AS barrier, ${pga.loc("k")}`,
+});
+const HELPER_CALLEES = [
+    // chat(v) or (0, m.chat)(v), a function or useCallback(function, deps)
+    `MATCH (x)-[:SON {key: 'callee'}]->(f0:Identifier:SequenceExpression)
+WITH f0
+OPTIONAL MATCH (f0)-[:SON {key: 'expressions', idx: 1}]->(f1:MemberExpression)
+WITH coalesce(f1.id, f0.id) AS calleeId
+MATCH (f:Identifier:MemberExpression) WHERE f.id = calleeId
+${boundTo("f", "")}
+OPTIONAL MATCH (xi)-[:SON {key: 'callee'}]->(hi:Identifier)
+WITH xi, hi.name AS hook
+OPTIONAL MATCH (xi)-[:SON {key: 'callee'}]->(hc:MemberExpression)
+WITH xi, hook, hc.id AS memberId
+OPTIONAL MATCH (xi)-[:SON {key: 'callee'}]->(hq:SequenceExpression)
+WITH xi, hook, memberId, hq
+OPTIONAL MATCH (hq)-[:SON {key: 'expressions', idx: 1}]->(hs:MemberExpression)
+WITH xi, hook, coalesce(memberId, hs.id) AS hookId
+OPTIONAL MATCH (hm:MemberExpression)-[:SON {key: 'property'}]->(hp:Identifier) WHERE hm.id = hookId
+WITH xi, coalesce(hook, hp.name) AS hook
+OPTIONAL MATCH (xi)-[:SON {key: 'arguments', idx: 0}]->(ha)
+WITH CASE WHEN xi.type = 'CallExpression' AND hook = 'useCallback' THEN ha.id ELSE xi.id END AS fnId
+MATCH (fn:${FUNCTIONS}) WHERE fn.id = fnId`,
+    // routes.user(v), m.routes.user(v)
+    `MATCH (x)-[:SON {key: 'callee'}]->(m0:MemberExpression) WHERE m0.props CONTAINS '"computed":false'
+WITH m0
+MATCH (m0)-[:SON {key: 'property'}]->(p0:Identifier)
+WITH m0, p0.name AS n0
+MATCH (m0)-[:SON {key: 'object'}]->(o1:Identifier:MemberExpression)
+${boundTo("o1", "n0, ")}
+WHERE xi.type = 'ObjectExpression'
+// its property n0: written once in the literal, and no spread or computed key that may replace it
+MATCH (xi)-[:SON {key: 'properties'}]->(mp)
+WITH n0, mp
+OPTIONAL MATCH (mp)-[:SON {key: 'key'}]->(mk:Identifier:StringLiteral)
+WITH n0, max(CASE WHEN mk.name = n0 OR mk.value = n0 THEN mp.id END) AS propId,
+  sum(CASE WHEN mp.type = 'SpreadElement' OR mp.props CONTAINS '"computed":true' THEN 2 WHEN mk.name = n0 OR mk.value = n0 THEN 1 ELSE 0 END) AS hits
+WHERE hits = 1
+MATCH (mp:ObjectProperty)-[:SON {key: 'value'}]->(fn) WHERE mp.id = propId`,
+];
 
 /** The sink is the first argument of $()/jQuery(). */
 const jquerySink = `MATCH (k) WHERE k.id = $sink
@@ -586,6 +778,8 @@ RETURN c.id AS id, 'attribute' AS kind, 'setAttribute name always holds a fixed 
 // way, and only those get a `barrier` reason.
 /** URL sinks (navigation, links, requests, history): where in the URL the value lands, and sinks that confine it. */
 export const confinements = (kinds: Kind[]): PGCypher[] => [urlPosition(kinds), historySink(kinds), pinnedPostMessage(kinds), ownTarget(kinds)];
+/** Navigation and link sinks only (a path is a barrier there): the raw location.search / location.hash, and the result of a path helper. */
+export const linkConfinements = (kinds: Kind[]): PGCypher[] => [rawPart(kinds), ...HELPER_CALLEES.map((c) => helperPath(c, kinds))];
 /** jQuery $() sinks: a selector string, not HTML. */
 export const selectorConfinements = (kinds: Kind[]): PGCypher[] => [selectorPosition(kinds), hashSelector(kinds)];
 /** postMessage sinks: a pinned target origin. */
