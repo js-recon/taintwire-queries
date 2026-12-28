@@ -254,14 +254,15 @@ WITH ${keep}, CASE WHEN writes = 0 AND good = 1 AND other = 0 THEN 1 ELSE 0 END 
  */
 const urlPosition = (kinds: Kind[]): PGCypher => {
     const onResource = kinds.filter((k) => RESOURCE.includes(k));
-    const mixed = onResource.length < kinds.length;
-    const why = mixed ? `CASE WHEN navigates = 0 AND ${resourceSink} THEN ${kindBarrier("kind", onResource)} ELSE ${kindBarrier("kind", kinds)} END` : kindBarrier("kind", kinds);
+    // a path is a barrier at navigation sinks only, and only those have the computed attribute name
+    const setter = kinds.includes("path");
+    const why = onResource.length < kinds.length ? `CASE WHEN ${setter ? "navigates = 0 AND " : ""}${resourceSink} THEN ${kindBarrier("kind", onResource)} ELSE ${kindBarrier("kind", kinds)} END` : kindBarrier("kind", kinds);
     return {
         query: `${shape(urlSink)}
 UNWIND ${pga.list(URL_KINDS.map(([k]) => k))} AS kind
 WITH cid, file, line, col, pre, mark, fixed, within, kind
 WHERE ${URL_KINDS.map(([k, re]) => `(kind = '${k}' AND regexp_full_match(pre, '${re}'))`).join("\n   OR ")}
-${mixed ? `${callerNavigates("cid, file, line, col, mark, fixed, within, kind")}\n` : ""}RETURN cid AS id, kind, ${text} AS text${barrier(why)}, file, line, col`,
+${setter ? `${callerNavigates("cid, file, line, col, mark, fixed, within, kind")}\n` : ""}RETURN cid AS id, kind, ${text} AS text${barrier(why)}, file, line, col`,
     };
 };
 
