@@ -20,9 +20,9 @@ export const sink: PGSelector = {
 export default {
     id: "cspt_url_request",
     name: `Client-side path traversal: URL value reaches a request URL`,
-    severity: "medium",
+    severity: "low",
     message: `URL-derived value reaches a request URL`,
-    description: `Taint flow from location.hash/search, document.URL/documentURI/referrer/baseURI or window.name (location.href is not a source here: polyfills and libraries routinely request the current URL) into the URL of a request: fetch, $fetch, axios and axios.get/post/..., window.fetch, XMLHttpRequest.open, new WebSocket or new EventSource. Review whether the value can change the request path.`,
+    description: `Taint flow from location.hash/search, document.URL/documentURI/referrer/baseURI or window.name (location.href is not a source here: polyfills and libraries routinely request the current URL) into the URL of a request: fetch, $fetch, axios and axios.get/post/..., window.fetch, XMLHttpRequest.open, new WebSocket or new EventSource. Review whether the value can change the request path. Low on its own: the impact depends on an endpoint of the same host that does harm with the fixed method and body, which the bundle can't show.`,
     author: "shriyanss",
     tags: ["next", "vue", "react", "svelte", "angular"],
     return: [sink],
