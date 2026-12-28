@@ -5,15 +5,17 @@ import { pga } from "./pga.pgq";
 
 const CHANNELS = pga.list(["Worker", "SharedWorker", "WebSocket", "EventSource", "BroadcastChannel"]);
 /**
- * The listener's receiver is a Worker, WebSocket, EventSource or BroadcastChannel: its messages come from this
- * origin's own script or server, not another window. The receiver is a name bound to `new Worker(...)`
+ * The listener's receiver is a Worker, WebSocket, EventSource or BroadcastChannel, or the page's navigator.serviceWorker:
+ * its messages come from this origin's own script or server, not another window. The receiver is a name bound to `new Worker(...)`
  * (`ws = new WebSocket(...); ws.onmessage = h`), or a field `x.p` where this file stores such an object under the
  * same name: `this.p = new Worker(...)`, `{ p: new Worker(...) }`, or `this.p = make(...)` with `make` a function
  * declaration that constructs one (a worker factory).
  * shortcut: a field is matched by its name in the file, not by its object; upgrade if a same-named field turns out
  * to hold a window. Joined nodes are label-free: a label missing from the graph fails the query.
  */
-const nonWindowReceiver = (o: string) => `(EXISTS { MATCH (${o})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'callee'}]->(zf)
+const nonWindowReceiver = (o: string) => `(EXISTS { MATCH (${o})-[:SON {key: 'property'}]->(zp), (${o})-[:SON {key: 'object'}]->(zn)
+WHERE ${o}.type = 'MemberExpression' AND zp.name = 'serviceWorker' AND ${pga.named("zn", "navigator", "znq")} }
+ OR EXISTS { MATCH (${o})-[:REFERS_TO]->(zd)<-[:SON {key: 'id'}]-(zx)-[:SON {key: 'init'}]->(zn)-[:SON {key: 'callee'}]->(zf)
 WHERE zn.type = 'NewExpression' AND zf.name IN ${CHANNELS} }
  OR EXISTS { MATCH (${o})-[:SON {key: 'property'}]->(zp), (za)-[:SON {key: 'left'}]->(zl)-[:SON {key: 'property'}]->(zlp), (za)-[:SON {key: 'right'}]->(zn)-[:SON {key: 'callee'}]->(zf)
 WHERE ${o}.type = 'MemberExpression' AND za.type = 'AssignmentExpression' AND zl.type = 'MemberExpression' AND zn.type = 'NewExpression' AND zf.name IN ${CHANNELS}
@@ -85,13 +87,148 @@ RETURN h.id AS id` },
     ],
 };
 
-/** The listener function itself: the handler when it's a function literal, or the function a handler name refers to. Listeners that check e.origin/e.source (see originChecked) are left out, unless the allowlist test is inverted. */
-export const listener: PGSelector = {
+// The receiver o of the registration of the handlers in $handler: onmessage = h, or addEventListener("message", h).
+// These queries take one step per MATCH, with a new node's filter after the WITH that binds it.
+const registration = `MATCH (h) WHERE h.id IN $handler
+MATCH (h)<-[hs:SON]-(r)
+WITH h, hs, r
+WHERE hs.key IN ['arguments', 'right']
+MATCH (r)-[rs:SON]->(m:MemberExpression)
+WITH h, rs, m
+WHERE rs.key IN ['callee', 'left']
+MATCH (m)-[:SON {key: 'object'}]->(o:Identifier)
+WITH h, o`;
+
+/** The host and path a script URL names (a Cypher expression), as the graph names its files. */
+const scriptPath = (u: string) => `regexp_replace(regexp_replace(${u}, '[?#].*$', ''), '^(https?:)?//', '')`;
+const host = (f: string) => `regexp_extract(${f}, '^[^/]*')`;
+/**
+ * A script that only runs in a worker: another file starts it by its full address or its path on the same host
+ * (importScripts("https://a.example/sw.js"), new Worker("/w.js"), navigator.serviceWorker.register("/sw.js")), it
+ * listens on the global self, and it names neither window nor document. The last two are needed too: a library may be
+ * loaded by pages and by workers. A SharedWorker gets its messages through ports, so it isn't one of them.
+ */
+const workerFile = (call: string) => `${registration}
+WHERE o.name = 'self' AND ${pga.isGlobal("o")}
+WITH DISTINCT h.id AS hid, h.file AS file
+OPTIONAL MATCH (u:Identifier) WHERE u.file = file AND u.name IN ['window', 'document']
+WITH hid, file, count(u) AS page
+WHERE page = 0
+${call}
+WITH hid, file, c
+MATCH (c)-[:SON {key: 'arguments'}]->(t:StringLiteral)
+WITH hid, file, t
+WHERE t.file <> file AND (${scriptPath("t.value")} = file OR (t.value =~ '/[^/].*' AND ${host("t.file")} + ${scriptPath("t.value")} = file AND ${host("t.file")} = ${host("file")}))
+RETURN DISTINCT hid AS id`;
+
+/**
+ * A function that is only a worker's source: it is passed to a wrapper that turns it into text and starts a worker from
+ * it (url = toUrl(fn.toString()); new Worker(url)), and at most calls it with an object of its own as `this`, the
+ * fallback without workers. The listener's receiver is the function's `this`, handed to an inner function called on the
+ * spot: function () { var scope = this; new (function (port) { port.onmessage = h })(scope) }.
+ */
+const workerSource = `${registration}
+MATCH (o)-[:REFERS_TO]->(pd:Identifier)
+WITH h, pd
+MATCH (pd)<-[pi:SON {key: 'params'}]-(f:FunctionExpression)
+WITH h, pi.idx AS pidx, f
+MATCH (f)<-[:SON {key: 'callee'}]-(q)
+WITH h, pidx, q
+MATCH (q)-[qa:SON {key: 'arguments'}]->(ar:Identifier)
+WITH h, pidx, qa, ar
+WHERE qa.idx = pidx
+MATCH (ar)-[:REFERS_TO]->(vd:Identifier)
+WITH h, vd
+MATCH (vd)<-[:SON {key: 'id'}]-(v:VariableDeclarator)
+WITH h, vd, v
+MATCH (v)-[:SON {key: 'init'}]->(th:ThisExpression)
+WITH h, vd, v, th
+OPTIONAL MATCH (vd)<-[:WRITES]-(w)
+WITH h, v, th, count(CASE WHEN w.id <> v.id THEN 1 END) AS rewritten
+WHERE rewritten = 0
+MATCH (fn) WHERE fn.file = th.file AND fn.startOffset < th.startOffset AND fn.endOffset > th.endOffset AND fn.type IN ['FunctionExpression', 'FunctionDeclaration', 'ObjectMethod', 'ClassMethod', 'ClassPrivateMethod', 'ClassProperty', 'StaticBlock']
+WITH h, max(fn.startOffset) AS start, th
+MATCH (fn:FunctionExpression) WHERE fn.file = th.file AND fn.startOffset = start AND fn.endOffset > th.endOffset
+WITH h, fn
+MATCH (fn)<-[na:SON {key: 'arguments'}]-(n)
+WITH h, na.idx AS nidx, n
+MATCH (n)-[:SON {key: 'callee'}]->(nc:Identifier)
+WITH h, nidx, nc
+MATCH (nc)-[:REFERS_TO]->(nd:Identifier)
+WITH h, nidx, nd
+MATCH (nd)<-[:SON {key: 'id'}]-(d:FunctionDeclaration)
+WITH h, nidx, d
+MATCH (d)-[dp:SON {key: 'params'}]->(a:Identifier)
+WITH h, nidx, d, dp, a
+WHERE dp.idx = nidx
+MATCH (u:Identifier)-[:REFERS_TO]->(a)
+WITH h, d, u
+MATCH (u)<-[us:SON]-(um)
+WITH h, d, u, us, um
+OPTIONAL MATCH (um)-[:SON {key: 'property'}]->(up:Identifier)
+WITH h, d, u, us, um, up
+OPTIONAL MATCH (um)<-[:SON {key: 'callee'}]-(uc:CallExpression)
+WITH h, d, u, us, um, up, uc
+OPTIONAL MATCH (uc)-[:SON {key: 'arguments', idx: 0}]->(ut:Identifier)
+WITH h, d, u, us, um, up, uc, ut
+OPTIONAL MATCH (ut)-[:REFERS_TO]->(utd:Identifier)
+WITH h, d, u, us, um, up, uc, utd
+OPTIONAL MATCH (utd)<-[:SON {key: 'id'}]-(uv:VariableDeclarator)
+WITH h, d, u, us, um, up, uc, uv
+OPTIONAL MATCH (uv)-[:SON {key: 'init'}]->(ui:ObjectExpression)
+WITH h, d, u, coalesce(us.key = 'object' AND up.name = 'toString' AND uc.id IS NOT NULL, false) AS text,
+  coalesce((um.type = 'UnaryExpression' AND um.operator = '!') OR (us.key = 'object' AND up.name = 'call' AND ui.id IS NOT NULL), false) AS harmless
+WITH h, d, max(CASE WHEN text THEN u.startOffset END) AS at, count(CASE WHEN NOT text AND NOT harmless THEN 1 END) AS other
+WHERE at IS NOT NULL AND other = 0
+MATCH (v:VariableDeclarator) WHERE v.file = d.file AND v.startOffset > d.startOffset AND v.startOffset < at AND v.endOffset > at AND v.endOffset < d.endOffset
+WITH DISTINCT h, v
+MATCH (v)-[:SON {key: 'id'}]->(vd:Identifier)
+WITH h, vd
+MATCH (vd)<-[:REFERS_TO]-(ur:Identifier)
+WITH h, ur
+MATCH (ur)<-[:SON {key: 'arguments'}]-(nw:NewExpression)
+WITH h, nw
+MATCH (nw)-[:SON {key: 'callee'}]->(wc:Identifier)
+WITH h, wc
+OPTIONAL MATCH (wc)-[:REFERS_TO]->(wd:Identifier)
+WITH h, wc, wd
+OPTIONAL MATCH (wd)<-[:SON {key: 'id'}]-(wv:VariableDeclarator)
+WITH h, wc, wv
+OPTIONAL MATCH (wv)-[:SON {key: 'init'}]->(wm:MemberExpression)
+WITH h, wc, wm
+OPTIONAL MATCH (wm)-[:SON {key: 'property'}]->(wp:Identifier)
+WITH h, wc, wp
+WHERE coalesce(wp.name, wc.name) = 'Worker'
+RETURN DISTINCT h.id AS id`;
+
+/** Handlers that only get messages of this site's own pages, see workerFile and workerSource. */
+const ownHandler: PGSelector = {
     uses: { handler },
     cypher: [
-        { query: `MATCH (f) WHERE f.id IN $handler AND f.type IN ${pga.functions} AND NOT ${originChecked("f")} RETURN f.id AS id` },
+        { query: workerFile(`MATCH (w:Identifier) WHERE w.name IN ['importScripts', 'Worker']
+WITH hid, file, w
+MATCH (w)<-[:SON {key: 'callee'}]-(c)`) },
+        { query: workerFile(`MATCH (w:Identifier) WHERE w.name IN ['importScripts', 'Worker', 'register']
+WITH hid, file, w
+MATCH (w)<-[:SON {key: 'property'}]-(wm:MemberExpression)
+WITH hid, file, w, wm
+MATCH (wm)-[:SON {key: 'object'}]->(wo)
+WITH hid, file, w, wm, wo
+WHERE w.name <> 'register' OR ${pga.named("wo", "serviceWorker", "woq")}
+MATCH (wm)<-[:SON {key: 'callee'}]-(c)`) },
+        { query: workerSource },
+        // A selector with no row at all would end the ones that use it, so there is always one.
+        { query: "MATCH (h) WHERE h.id IN $handler RETURN 'none' AS id LIMIT 1" },
+    ],
+};
+
+/** The listener function itself: the handler when it's a function literal, or the function a handler name refers to. Listeners that check e.origin/e.source (see originChecked) are left out, unless the allowlist test is inverted, and so are the ones in ownHandler. */
+export const listener: PGSelector = {
+    uses: { handler, own: ownHandler },
+    cypher: [
+        { query: `MATCH (f) WHERE f.id IN $handler AND NOT f.id IN $own AND f.type IN ${pga.functions} AND NOT ${originChecked("f")} RETURN f.id AS id` },
         { query: `MATCH (h:Identifier)${pga.refersTo}(d:Identifier)${pga.of.id}(x)
-WHERE h.id IN $handler
+WHERE h.id IN $handler AND NOT h.id IN $own
 OPTIONAL MATCH (x)${pga.init}(i)
 WITH CASE WHEN x.type IN ${pga.functions} THEN x.id ELSE i.id END AS fid, CASE WHEN x.type IN ${pga.functions} THEN x.type ELSE i.type END AS ft
 WHERE ft IN ${pga.functions}
