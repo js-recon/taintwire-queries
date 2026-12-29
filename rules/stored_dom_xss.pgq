@@ -29,6 +29,8 @@ WITH ${keep}, p0 + '|' + coalesce(list_to_string(',', l1), '') + '|' + coalesce(
 /**
  * getItem(k) where every setItem(k, v) in the code stores what it loaded: v holds x.responseText, a name declared from it or from an
  * await, or the parameter of a .then() callback.
+ * shortcut: any awaited value or promise result counts as loaded, also one that never came from a request; follow it to its request if
+ * the row ever becomes more than a note.
  */
 const cachedCopy: PGCypher = {
     query: `MATCH (s:CallExpression) WHERE s.id = $source
