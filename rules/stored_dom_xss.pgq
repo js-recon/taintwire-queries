@@ -1,14 +1,90 @@
-import type { PGRule, PGSelector } from "@js-recon/taintwire";
+import type { PGCypher, PGRule, PGSelector } from "@js-recon/taintwire";
 import { storedValue } from "../lib/sources.pgq";
 import { htmlSinks, frameworkHtmlSinks, jsExecSinks, scriptSinks } from "../lib/sinks.pgq";
 import { interceptors } from "../lib/interceptors.pgq";
 import { exclusions } from "../lib/env.pgq";
 import { htmlConfinements } from "../lib/confinements.pgq";
-import { CSS } from "../lib/barriers.pgq";
+import { CSS, NOTE } from "../lib/barriers.pgq";
+import { pga } from "../lib/pga.pgq";
+
+/**
+ * From the storage key node k, sig: its parts two levels deep, a name as its binding. Two keys with the same sig are the same expression
+ * (k, "a", "a-" + k, `a-${k}`) over the same variables.
+ */
+const keyParts = (k: string, keep: string, sig: string) => {
+    const part = (n: string) => `${n}.type + ':' + coalesce(${n}d.id, ${n}.name, cast(${n}.value, 'STRING'), ${n}.operator, '')`;
+    return `OPTIONAL MATCH (${k})-[:REFERS_TO]->(${k}d)
+WITH ${keep}, ${k}, ${k}d
+OPTIONAL MATCH (${k})-[e1:SON]->(k1)
+WITH ${keep}, ${k}, ${k}d, k1, e1.key + cast(coalesce(e1.idx, 0), 'STRING') AS r1
+OPTIONAL MATCH (k1)-[:REFERS_TO]->(k1d)
+WITH ${keep}, ${k}, ${k}d, k1, r1, k1d
+OPTIONAL MATCH (k1)-[e2:SON]->(k2)
+WITH ${keep}, ${k}, ${k}d, k1, r1, k1d, k2, e2.key + cast(coalesce(e2.idx, 0), 'STRING') AS r2
+OPTIONAL MATCH (k2)-[:REFERS_TO]->(k2d)
+WITH ${keep}, ${part(k)} AS p0, r1 + ${part("k1")} AS p1, r1 + r2 + ${part("k2")} AS p2
+WITH ${keep}, p0, list_sort(collect(DISTINCT p1)) AS l1, list_sort(collect(DISTINCT p2)) AS l2
+WITH ${keep}, p0 + '|' + coalesce(list_to_string(',', l1), '') + '|' + coalesce(list_to_string(',', l2), '') AS ${sig}`;
+};
+/**
+ * getItem(k) where every setItem(k, v) in the code stores what it loaded: v holds x.responseText, a name declared from it or from an
+ * await, or the parameter of a .then() callback.
+ */
+const cachedCopy: PGCypher = {
+    query: `MATCH (s:CallExpression) WHERE s.id = $source
+MATCH (s)${pga.callee}(sm:MemberExpression)
+WITH s, sm
+MATCH (sm)${pga.property}(sp:Identifier)
+WITH s, sp.name AS method
+WHERE method = 'getItem'
+MATCH (s)${pga.arguments("sa")}(rk)
+WITH s.id AS sid, sa.idx AS at, rk
+WHERE at = 0
+${keyParts("rk", "sid", "want")}
+MATCH (p:Identifier) WHERE p.name = 'setItem'
+WITH sid, want, p
+MATCH (p)<-[:SON {key: 'property'}]-(cm)
+WITH sid, want, cm
+MATCH (cm)<-[:SON {key: 'callee'}]-(c)
+WITH sid, want, c
+MATCH (c)${pga.arguments("ca")}(wk)
+WITH sid, want, c.id AS cid, ca.idx AS at, wk
+WHERE at = 0
+${keyParts("wk", "sid, want, cid", "have")}
+WHERE have = want
+MATCH (c:CallExpression) WHERE c.id = cid
+WITH sid, c
+MATCH (c)${pga.arguments("va")}(v)
+WITH sid, c, va.idx AS at, v
+WHERE at = 1
+MATCH (z) WHERE z.file = v.file AND z.startOffset >= v.startOffset AND z.endOffset <= v.endOffset AND z.type IN ['Identifier', 'MemberExpression']
+WITH sid, c, z
+OPTIONAL MATCH (z)${pga.property}(zp)
+WITH sid, c, z, zp
+OPTIONAL MATCH (z)-[:REFERS_TO]->(zd)
+WITH sid, c, zp, zd
+OPTIONAL MATCH (zd)<-[he:SON]-(h)
+WITH sid, c, zp, h, he.key AS role, he.idx AS at
+OPTIONAL MATCH (h)${pga.init}(hi)
+WITH sid, c, zp, h, role, at, hi
+OPTIONAL MATCH (hi)${pga.property}(hp)
+WITH sid, c, zp, h, role, at, hi, hp
+OPTIONAL MATCH (h)<-[ta:SON]-(t)
+WITH sid, c, zp, role, at, hi, hp, ta.key AS cb, t
+OPTIONAL MATCH (t)${pga.callee}(tm)
+WITH sid, c, zp, role, at, hi, hp, cb, tm
+OPTIONAL MATCH (tm)${pga.property}(tp)
+WITH sid, c.id AS cid, max(CASE WHEN zp.name = 'responseText' OR (role = 'id' AND (hp.name = 'responseText' OR hi.type = 'AwaitExpression'))
+    OR (role = 'params' AND at = 0 AND cb = 'arguments' AND tp.name = 'then') THEN 1 ELSE 0 END) AS loaded
+WITH sid, count(cid) AS writes, sum(loaded) AS copies
+WHERE writes = copies
+MATCH (n:CallExpression) WHERE n.id = sid
+RETURN n.id AS id, 'key' AS kind, 'the code stores what it loaded under this key' AS text, '${NOTE.cachedCopy}' AS note, ${pga.loc("n")}`,
+};
 
 /** stored value reaches an HTML or JavaScript execution sink */
 export const sink: PGSelector = {
-    interceptors,
+    interceptors: [...interceptors, cachedCopy],
     exclusions,
     confinements: htmlConfinements(CSS),
     from: storedValue,
